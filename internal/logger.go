@@ -8,7 +8,6 @@ Licensed under the MIT License.
 package internal
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"time"
@@ -16,35 +15,50 @@ import (
 	"github.com/rs/zerolog"
 )
 
-func GetLogger(cfg *OutputConfig) (*zerolog.Logger, error) {
+type Logger struct {
+	zerolog.Logger
+	file *os.File
+}
+
+func (l *Logger) Close() error {
+	if l.file != nil {
+		return l.file.Close()
+	}
+	return nil
+}
+
+// UTC makes filenames sortable. CreateTemp adds an exclusive random suffix
+// even when two processes observe the same clock value.
+func outputFile(prefix, extension string) (*os.File, error) {
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	return os.CreateTemp(".", prefix+stamp+"_*"+extension)
+}
+
+func GetLogger(cfg *OutputConfig) (*Logger, error) {
 	if cfg == nil || cfg.LogConfig == nil || (!cfg.LogConfig.ToConsole && !cfg.LogConfig.ToFile) {
-		discardLogger := zerolog.New(io.Discard)
-		return &discardLogger, nil
+		return &Logger{Logger: zerolog.Nop()}, nil
 	}
-
-	writers := make([]io.Writer, 0)
-	level, err := zerolog.ParseLevel(cfg.LogConfig.Level)
-	if err != nil {
-		return nil, err
-	}
-	zerolog.SetGlobalLevel(level)
-	if cfg.LogConfig.ToConsole {
-		writers = append(writers, &zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.TimeOnly})
-	}
-
-	var f *os.File
-	if cfg.LogConfig.ToFile {
-		var err error
-		filename := fmt.Sprintf("loadhound_%s.log", time.Now().Format(time.RFC3339))
-		// #nosec G304 -- filename is generated internally, not from user input
-		f, err = os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	level := zerolog.InfoLevel
+	if cfg.LogConfig.Level != "" {
+		parsed, err := zerolog.ParseLevel(cfg.LogConfig.Level)
 		if err != nil {
 			return nil, err
 		}
+		level = parsed
+	}
+	var writers []io.Writer
+	if cfg.LogConfig.ToConsole {
+		writers = append(writers, &zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.TimeOnly})
+	}
+	var file *os.File
+	if cfg.LogConfig.ToFile {
+		f, err := outputFile("loadhound_", ".log")
+		if err != nil {
+			return nil, err
+		}
+		file = f
 		writers = append(writers, f)
 	}
-
-	multiWriter := zerolog.MultiLevelWriter(writers...)
-	logger := zerolog.New(multiWriter).With().Timestamp().Logger()
-	return &logger, nil
+	logger := zerolog.New(zerolog.MultiLevelWriter(writers...)).Level(level).With().Timestamp().Logger()
+	return &Logger{Logger: logger, file: file}, nil
 }

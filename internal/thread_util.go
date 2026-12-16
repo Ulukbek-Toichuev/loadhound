@@ -8,6 +8,7 @@ Licensed under the MIT License.
 package internal
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -45,16 +46,9 @@ func (i *SharedId) GetId() int {
 	return i.idx
 }
 
-func EvaluatePacing(start time.Time, pacing time.Duration) {
-	if pacing == 0 {
-		return
+func EvaluatePacing(ctx context.Context, start time.Time, pacing time.Duration) bool {
+	if pacing <= 0 {
+		return ctx.Err() == nil
 	}
-	elapsed := time.Since(start)
-	if elapsed >= pacing {
-		return
-	}
-	remaining := pacing - elapsed
-	if remaining > 0 {
-		time.Sleep(remaining)
-	}
+	return waitUntil(ctx, start.Add(pacing))
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInitThreads(t *testing.T) {
@@ -24,9 +25,7 @@ func TestInitThreads(t *testing.T) {
 		Query:       "SELECT * FROM users;",
 	}
 	mockExecutor, err := NewStatementExecutor(context.Background(), time.Second, cfg, nil)
-	if err != nil {
-		return
-	}
+	require.NoError(t, err)
 	tests := []struct {
 		name    string
 		threads int
@@ -230,7 +229,7 @@ func TestEvaluatePacing(t *testing.T) {
 			}
 
 			pacingStart := time.Now()
-			EvaluatePacing(start, tt.pacing)
+			EvaluatePacing(context.Background(), start, tt.pacing)
 			pacingDuration := time.Since(pacingStart)
 
 			totalDuration := time.Since(start)
@@ -252,28 +251,10 @@ func TestEvaluatePacing(t *testing.T) {
 }
 
 func TestEvaluatePacing_PrecisionTest(t *testing.T) {
-	t.Run("precise timing with small pacing values", func(t *testing.T) {
-		pacing := 10 * time.Millisecond
-		start := time.Now()
-
-		// Sleep for less than pacing
-		time.Sleep(3 * time.Millisecond)
-
-		pacingStart := time.Now()
-		EvaluatePacing(start, pacing)
-		pacingDuration := time.Since(pacingStart)
-
-		totalDuration := time.Since(start)
-
-		// The remaining sleep should be approximately 7ms
-		expectedRemaining := 7 * time.Millisecond
-		tolerance := 3 * time.Millisecond
-
-		assert.True(t, pacingDuration >= expectedRemaining-tolerance,
-			"Expected pacing sleep of ~%v, got %v", expectedRemaining, pacingDuration)
-		assert.True(t, totalDuration >= pacing-tolerance,
-			"Total duration should be ~%v, got %v", pacing, totalDuration)
-	})
+	const pacing = 10 * time.Millisecond
+	start := time.Now().Add(-3 * time.Millisecond)
+	require.True(t, EvaluatePacing(context.Background(), start, pacing))
+	require.GreaterOrEqual(t, time.Since(start), pacing)
 }
 
 func TestEvaluatePacing_EdgeCases(t *testing.T) {
@@ -285,7 +266,7 @@ func TestEvaluatePacing_EdgeCases(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 
 		pacingStart := time.Now()
-		EvaluatePacing(start, pacing)
+		EvaluatePacing(context.Background(), start, pacing)
 		pacingDuration := time.Since(pacingStart)
 
 		// Should not sleep since elapsed > pacing
@@ -294,30 +275,21 @@ func TestEvaluatePacing_EdgeCases(t *testing.T) {
 	})
 
 	t.Run("very large pacing value", func(t *testing.T) {
-		pacing := time.Hour
-		start := time.Now()
-
-		// Small artificial wait
-		time.Sleep(time.Millisecond)
-
-		pacingStart := time.Now()
-
-		// Use a timeout to prevent test from hanging
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		done := make(chan bool, 1)
-		go func() {
-			EvaluatePacing(start, pacing)
-			done <- true
-		}()
-
+		go func() { done <- EvaluatePacing(ctx, time.Now(), time.Hour) }()
 		select {
 		case <-done:
-			t.Fatal("EvaluatePacing should not complete quickly with large pacing value")
-		case <-time.After(100 * time.Millisecond):
-			// This is expected - the function should still be sleeping
-			// We can't easily test the full hour wait, so we just verify it started sleeping
-			pacingDuration := time.Since(pacingStart)
-			assert.True(t, pacingDuration >= 100*time.Millisecond,
-				"Should be sleeping for large pacing value")
+			t.Fatal("pacing completed before cancellation")
+		case <-time.After(10 * time.Millisecond):
+			cancel()
+		}
+		select {
+		case completed := <-done:
+			assert.False(t, completed)
+		case <-time.After(time.Second):
+			t.Fatal("pacing ignored cancellation")
 		}
 	})
 }
@@ -341,7 +313,7 @@ func TestEvaluatePacing_ConcurrentUsage(t *testing.T) {
 				time.Sleep(time.Duration(id) * time.Millisecond)
 
 				pacingStart := time.Now()
-				EvaluatePacing(localStart, pacing)
+				EvaluatePacing(context.Background(), localStart, pacing)
 				pacingDuration := time.Since(pacingStart)
 
 				results <- pacingDuration
@@ -372,7 +344,7 @@ func BenchmarkEvaluatePacing_NoPacing(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		EvaluatePacing(start, 0)
+		EvaluatePacing(context.Background(), start, 0)
 	}
 }
 
@@ -382,6 +354,6 @@ func BenchmarkEvaluatePacing_WithPacing(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		start := time.Now()
-		EvaluatePacing(start, pacing)
+		EvaluatePacing(context.Background(), start, pacing)
 	}
 }

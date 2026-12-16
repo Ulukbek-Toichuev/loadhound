@@ -1,6 +1,6 @@
 # LoadHound
 
-![Go Version](https://img.shields.io/badge/Go-1.21+-brightgreen)
+![Go Version](https://img.shields.io/badge/Go-1.23.0+-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Status](https://img.shields.io/badge/status-stable-green)
 ![CI](https://github.com/Ulukbek-Toichuev/loadhound/actions/workflows/go.yml/badge.svg)
@@ -10,13 +10,34 @@
 
 ## Quick Start
 
-```bash
-# Download and install (replace with actual installation method)
-go install github.com/Ulukbek-Toichuev/loadhound@latest
+With Go 1.23.0 or later, run the checked-out version from the project root.
+Save this as `smoke.toml` and set the DSN for your PostgreSQL test database.
+The query works without creating tables.
 
-# Run a load test
-loadhound -run my-test-scenario.toml
+```toml
+[db]
+driver = "postgres"
+dsn = "postgres://localhost/loadhound?sslmode=disable"
+
+[[workflow.scenarios]]
+name = "smoke"
+iterations = 5
+threads = 2
+pacing = "100ms"
+
+[workflow.scenarios.statement]
+query = "SELECT 1"
+
+[output.report]
+to_console = true
 ```
+
+```bash
+go run . -run smoke.toml
+```
+
+A complete run makes ten attempts. The [longer example](simple-test-example.toml) uses
+a table named `loadhound_table` with `rand_bool` and `rand_int` columns.
 
 ## Table of Contents
 
@@ -46,6 +67,8 @@ loadhound -run my-test-scenario.toml
 
 ### Using Go Install
 
+This installs the latest published tag. Build from source to test changes on `main`.
+
 ```bash
 go install github.com/Ulukbek-Toichuev/loadhound@latest
 ```
@@ -55,14 +78,18 @@ go install github.com/Ulukbek-Toichuev/loadhound@latest
 ```bash
 git clone https://github.com/Ulukbek-Toichuev/loadhound.git
 cd loadhound
-go build -o loadhound cmd/main.go
+go build -o loadhound .
 ```
+
+On Windows, use `go build -o loadhound.exe .` and `.\loadhound.exe -run smoke.toml`.
 
 ### Binary Releases
 
 Download pre-compiled binaries from the [releases page](https://github.com/Ulukbek-Toichuev/loadhound/releases).
 
 ## Configuration Reference
+
+Unknown keys and negative counts or durations are rejected. Relative `path_to_query` paths resolve from the directory containing the TOML file.
 
 ### Database Configuration (`[db]`)
 
@@ -80,6 +107,8 @@ Download pre-compiled binaries from the [releases page](https://github.com/Ulukb
 | `conn_max_idle_time` | duration | No | Maximum time a connection can remain idle | Database driver default | `"30m"` |
 | `conn_max_life_time` | duration | No | Maximum lifetime of a connection | Database driver default | `"1h"` |
 
+All scenarios run concurrently using one connection pool. Setting `max_idle_connections = 0` explicitly disables idle connections. Older files using `conn_max_lifetime` are accepted. Specify only one spelling.
+
 ### Workflow Configuration (`[workflow]`)
 
 #### Scenarios (`[[workflow.scenarios]]`)
@@ -90,10 +119,14 @@ Download pre-compiled binaries from the [releases page](https://github.com/Ulukb
 | `iterations` | int | No* | Number of iterations per thread | Must be > 0 if duration not set | `100` |
 | `duration` | duration | No* | Total runtime for the scenario | Mutually exclusive with iterations | `"30s"`, `"5m"` |
 | `threads` | int | Yes | Number of concurrent threads | Must be >= 1 | `4` |
-| `pacing` | duration | No | Delay between iterations within each thread | Cannot exceed duration | `"1s"`, `"500ms"` |
-| `ramp_up` | duration | No | Time to gradually increase from 0 to N threads | - | `"10s"` |
+| `pacing` | duration | No | Minimum interval between starts on one thread | Cannot exceed duration | `"1s"`, `"500ms"` |
+| `ramp_up` | duration | No | Time to start all threads | Included in duration | `"10s"` |
 
 *Either `iterations` or `duration` must be specified, but not both.
+
+With `ramp_up`, the first thread starts at `ramp_up / threads` and the last at `ramp_up` if time permits. No new workers are needed once the deadline is reached. Leave time after the ramp for the full load. Without a ramp, all threads start immediately.
+
+Each thread waits for the previous query to finish. If a query takes 200 ms and `pacing = "1s"`, the next start is around 800 ms later. There is no pacing delay after the last iteration.
 
 #### Statement Configuration (`[workflow.scenarios.statement]`)
 
@@ -137,13 +170,13 @@ Duration values use Go's duration format:
 ```toml
 [db]
 driver="postgres"
-dsn="postgres://postgres:passwd@localhost:5432/loadhound_db?sslmode=disable"
+dsn="postgres://localhost:5432/loadhound_db?sslmode=disable"
 
 # [db.conn_pool]
 # max_open_connections=2
 # max_idle_connections=2
 # conn_max_idle_time="1m"
-# conn_max_lifetime="1m"
+# conn_max_life_time="1m"
 
 [workflow]
 
@@ -183,128 +216,91 @@ level="info"
 | Function | Description | Return type |
 | ---------|-------------|------------- |
 | `randBool` | Returns `true` or `false` | `bool` |
-| `randIntRange(a, b)` | Random integer in range | `int` |
+| `randIntRange(a, b)` | Random integer from a (inclusive) to b (exclusive) | `int` |
 | `randFloat64InRange(a, b)` | Random float in range | `float64` |
 | `randUUID` | Random UUID string | `string` |
-| `randStrRange(a, b)` | Random string of given length | `string` |
-| `getTimestampNow` | Current timestamp | `int` |
+| `randStrRange(a, b)` | Random string with length between a and b inclusive | `string` |
+| `getTimestampNow` | Local time with six fractional digits | `string` |
+
+The TOML syntax uses spaces between arguments and commas between generators,
+for example `args = "randBool, randIntRange 100 1000"`. Use PostgreSQL placeholders
+such as `$1` and `$2`, or `?` for MySQL. A non-empty `args` prepares the statement
+before the scenario starts. `randStringInRange` is an alias for `randStrRange`.
 
 ### Logs
 
-- Logs can be saved in file with name: `loadhound_2006-01-02T15:04:05Z07:00.log`
-- LoadHound supports global log levels: `panic fatal error warn info debug trace`
-- Logs format in `console`:
-
-```bash
-20:01:35 INF LoadHound started
-20:01:35 INF Database connection established driver=postgres dsn=postgres://postgres:passwd@localhost:5432/loadhound_db?sslmode=disable
-20:01:35 INF Initializing scenarios scenarios_count=1
-20:01:50 ERR Query execution failed error=EOF duration=221.831166ms query="select * from loadhound_table lt where lt.rand_bool = $1 and lt.rand_int = $2;" scenario_id=0 scenario_name=select_scenario thread_id=1
-20:01:50 ERR Query execution failed error=EOF duration=224.628666ms query="select * from loadhound_table lt where lt.rand_bool = $1 and lt.rand_int = $2;" scenario_id=0 scenario_name=select_scenario thread_id=4
-20:01:55 INF All scenarios completed successfully
-20:01:55 INF Test completed successfully total_duration=20.021146375s
-```
-
-- Logs format in `.log` file:
-
-```log
-{"level":"info","time":"2025-07-29T20:01:35+03:00","message":"LoadHound started"}
-{"level":"info","driver":"postgres","dsn":"postgres://postgres:passwd@localhost:5432/loadhound_db?sslmode=disable","time":"2025-07-29T20:01:35+03:00","message":"Database connection established"}
-{"level":"info","scenarios_count":1,"time":"2025-07-29T20:01:35+03:00","message":"Initializing scenarios"}
-{"level":"error","scenario_name":"select_scenario","scenario_id":0,"thread_id":1,"error":"EOF","duration":"221.831166ms","query":"select * from loadhound_table lt where lt.rand_bool = $1 and lt.rand_int = $2;","time":"2025-07-29T20:01:50+03:00","message":"Query execution failed"}
-{"level":"error","scenario_name":"select_scenario","scenario_id":0,"thread_id":4,"error":"EOF","duration":"224.628666ms","query":"select * from loadhound_table lt where lt.rand_bool = $1 and lt.rand_int = $2;","time":"2025-07-29T20:01:50+03:00","message":"Query execution failed"}
-{"level":"info","time":"2025-07-29T20:01:55+03:00","message":"All scenarios completed successfully"}
-{"level":"info","total_duration":"20.021146375s","time":"2025-07-29T20:01:55+03:00","message":"Test completed successfully"}
-```
+Console logs go to standard error. File logs use one JSON object per line.
+The default log level is `info` when a destination is enabled. Each run creates
+a new `loadhound_<UTC timestamp>_<suffix>.log` in the working directory.
 
 ### Report
 
-- Report can be saved in .json file with name: `loadhound_2006-01-02T15:04:05Z07:00.json`
-- Report contains your .toml configuration and report
-- Report format in `console`:
+Each scenario has a result at `workflow.scenarios[i].report`. File output creates
+a new `loadhound_report_<UTC timestamp>_<suffix>.json` in the working directory.
+Filenames use UTC digits without colons and an exclusive suffix. LoadHound omits the
+configured DSN and SQL text from the report and log fields. Check database error
+messages for sensitive values before sharing results.
 
-```bash
-========== LoadHound Report ==========
-duration: 20.021146375s
+- `threads_total` counts launched workers. `threads` in the configuration is the requested count.
+- `qps` includes successful and failed attempts over the actual scenario duration, including ramp-up and pacing.
+- Latency includes waiting for a connection and reading and closing the result set. It excludes argument generation and pacing. Per-worker t-digests are merged to estimate p50, p90 and p95 across all attempts. Min and max are tracked directly.
+- `affected_rows` counts rows read for row-returning statements and affected rows for other statements.
+- With no samples, latency fields are `null` in JSON and `N/A` in the console.
+- `top_errors` lists up to five errors in descending frequency, sorted by text on ties. `top_error_counts` contains their frequencies.
 
-Query
-total: 80 success_rate: 97.50% failed_rate: 2.50%
-qps: 4.00 affected rows: 217
-response time - min: 58.64975ms  max: 411.507041ms
-response time - p50: 358.288667ms  p90: 391.202529ms  p95: 397.304208ms
-
-Thread
-thread count: 4
-iteration count: 80
-
-Errors
-errors count: 2
-1. EOF
-```
-
-- Report format in `.json` file:
+The following example shows the `report` object for a completed scenario.
 
 ```json
 {
-  "test_config": {
-    "db": {
-      "driver": "postgres",
-      "dsn": "postgres://postgres:passwd@localhost:5432/loadhound_db?sslmode=disable",
-      "conn_pool": null
-    },
-    "workflow": {
-      "scenarios": [
-        {
-          "duration": "20s",
-          "pacing": "1s",
-          "ramp_up": "0s",
-          "name": "select_scenario",
-          "iterations": 0,
-          "threads": 4,
-          "statement": {
-            "name": "select",
-            "query": "select * from loadhound_table lt where lt.rand_bool = $1 and lt.rand_int = $2;",
-            "args": "randBool, randIntRange 100 1000"
-          }
-        }
-      ]
-    },
-    "output": {
-      "report": {
-        "to_file": true,
-        "to_console": true
-      },
-      "log": {
-        "level": "info",
-        "to_file": true,
-        "to_console": true
-      }
-    }
-  },
-  "test_duration": "20.021146375s",
-  "query_data": {
-    "queries_total": 80,
-    "qps": "4.00",
-    "min_resp_time": "58.64975ms",
-    "max_resp_time": "411.507041ms",
-    "success_rate": "97.50%",
-    "failed_rate": "2.50%",
-    "p50_resp_time": "358.288667ms",
-    "p90_resp_time": "391.202529ms",
-    "p95_resp_time": "397.304208ms",
-    "affected_rows": 217,
-    "err_total": 2,
-    "top_errors": [
-      "EOF"
-    ]
-  },
-  "thread_data": {
-    "thread_count": 4,
-    "iteration_count": 80
-  }
+  "status": "completed",
+  "scenario_duration": "15s",
+  "threads_total": 2,
+  "iterations_total": 30,
+  "queries_total": 30,
+  "qps": "2.00",
+  "min_resp_time": "1ms",
+  "max_resp_time": "9ms",
+  "success_rate": "100.00%",
+  "failed_rate": "0.00%",
+  "p50_resp_time": "3ms",
+  "p90_resp_time": "5ms",
+  "p95_resp_time": "8ms",
+  "affected_rows": 90,
+  "err_total": 0,
+  "top_errors": [],
+  "top_error_counts": {}
 }
 ```
-  
+
+### Exit status
+
+| Scenario status | Meaning | CLI outcome |
+|---|---|---|
+| `completed` | All queries succeeded | Success |
+| `completed_with_errors` | Some queries succeeded and some failed | Success with errors in the report |
+| `failed` | Every query failed | Nonzero |
+| `empty` | No queries ran | Nonzero |
+| `canceled` | The run was interrupted | Nonzero |
+
+Query errors do not stop other scenarios. A single failed, empty or canceled
+scenario makes the whole command exit with code 1 after reporting. Cancellation
+stops new starts, interrupts pacing, waits for running workers and produces a
+partial report if enabled. Configuration, connection and output failures also
+return a nonzero exit code.
+
+## Tests
+
+```bash
+go test ./...
+go test -race -coverprofile=cover.out ./...
+go tool cover -func=cover.out
+```
+
+The race detector needs cgo and a compatible C compiler. The regular tests
+use an in-memory SQL driver. To run `TestDatabaseIntegration`, set
+`LOADHOUND_TEST_POSTGRES_DSN` or `LOADHOUND_TEST_MYSQL_DSN` for a disposable test
+database that allows temporary tables. CI supplies both database services.
+
 ## Supported Databases
 
 | Databases | Driver |

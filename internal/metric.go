@@ -26,6 +26,7 @@ type Metric struct {
 	// Timing information
 	StartTime time.Time
 	StopTime  time.Time
+	Canceled  bool
 
 	IterationsTotal int64
 	ThreadsTotal    int64
@@ -34,6 +35,8 @@ type Metric struct {
 	RowsAffected int64
 	QueriesTotal int64
 	ErrorsTotal  int64
+	MinResponse  time.Duration
+	MaxResponse  time.Duration
 
 	// Error tracking
 	ErrMap map[string]int64
@@ -59,6 +62,10 @@ func (m *Metric) SetStartTime(at time.Time) {
 }
 
 func (m *Metric) SetStopTime(at time.Time) {
+	m.finish(at, false)
+}
+
+func (m *Metric) finish(at time.Time, canceled bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -66,6 +73,7 @@ func (m *Metric) SetStopTime(at time.Time) {
 		return
 	}
 	m.StopTime = at
+	m.Canceled = canceled
 }
 
 func (m *Metric) AddIter() {
@@ -90,13 +98,48 @@ func (m *Metric) SubmitQueryResult(q *QueryResult) error {
 		return nil
 	}
 
+	if err := m.Td.Add(float64(q.ResponseTime)); err != nil {
+		return err
+	}
+	m.updateRange(q.ResponseTime, q.ResponseTime)
 	m.RowsAffected += q.RowsAffected
 	m.QueriesTotal++
 	if q.Err != nil {
 		m.ErrorsTotal++
 		m.ErrMap[q.Err.Error()]++
 	}
-	return m.Td.Add(float64(q.ResponseTime))
+	return nil
+}
+
+func (m *Metric) updateRange(low, high time.Duration) {
+	if m.QueriesTotal == 0 || low < m.MinResponse {
+		m.MinResponse = low
+	}
+	if m.QueriesTotal == 0 || high > m.MaxResponse {
+		m.MaxResponse = high
+	}
+}
+
+// Merge combines a completed worker's samples without changing the scenario clock.
+func (m *Metric) Merge(worker *Metric) error {
+	sample := worker.GetSnapshot()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.Td.Merge(sample.Td); err != nil {
+		return err
+	}
+	if sample.QueriesTotal > 0 {
+		m.updateRange(sample.MinResponse, sample.MaxResponse)
+	}
+	m.ThreadsTotal += sample.ThreadsTotal
+	m.IterationsTotal += sample.IterationsTotal
+	m.RowsAffected += sample.RowsAffected
+	m.QueriesTotal += sample.QueriesTotal
+	m.ErrorsTotal += sample.ErrorsTotal
+	for msg, count := range sample.ErrMap {
+		m.ErrMap[msg] += count
+	}
+	return nil
 }
 
 func (m *Metric) GetSnapshot() *Metric {
@@ -111,6 +154,11 @@ func (m *Metric) GetSnapshot() *Metric {
 	}
 
 	return &Metric{
+		mu:              &sync.Mutex{},
+		ThreadsTotal:    m.ThreadsTotal,
+		Canceled:        m.Canceled,
+		MinResponse:     m.MinResponse,
+		MaxResponse:     m.MaxResponse,
 		StartTime:       m.StartTime,
 		StopTime:        m.StopTime,
 		IterationsTotal: m.IterationsTotal,

@@ -457,7 +457,7 @@ func TestValidateConfig(t *testing.T) {
 				},
 			},
 			expectError: true,
-			errorMsg:    "query: (SELECT * FROM users) and path to file with query: (/path/to/query.sql) are mutual exclusion - specify only one",
+			errorMsg:    "query and path_to_query are mutually exclusive",
 		},
 		{
 			name: "multiple query source scenarios",

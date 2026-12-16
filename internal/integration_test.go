@@ -1,0 +1,73 @@
+/*
+LoadHound — Relentless load testing tool for SQL databases.
+Copyright © 2025 Toichuev Ulukbek t.ulukbek01@gmail.com
+
+Licensed under the MIT License.
+*/
+
+package internal
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+)
+
+// The CI job supplies disposable databases. Keep the data on a single
+// connection so the temporary table disappears when the test closes it.
+func TestDatabaseIntegration(t *testing.T) {
+	for _, tc := range []struct{ driver, variable, param, slow string }{
+		{"postgres", "LOADHOUND_TEST_POSTGRES_DSN", "$1", "SELECT pg_sleep(5)"},
+		{"mysql", "LOADHOUND_TEST_MYSQL_DSN", "?", "SELECT SLEEP(5)"},
+	} {
+		t.Run(tc.driver, func(t *testing.T) {
+			dsn := os.Getenv(tc.variable)
+			if dsn == "" {
+				t.Skipf("set %s for integration tests", tc.variable)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cfg := &DbConfig{Driver: tc.driver, Dsn: dsn, ConnPoolCfg: &ConnPoolCfg{MaxOpenConnections: 1, MaxIdleConnections: 1}}
+			client, err := NewSQLClient(ctx, cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			require.NoError(t, client.ExecContext(ctx, "CREATE TEMPORARY TABLE loadhound_test_rows (n INTEGER)").Err)
+			for _, query := range []string{
+				"INSERT INTO loadhound_test_rows (n) VALUES (" + tc.param + ")",
+				"SELECT n FROM loadhound_test_rows WHERE n=" + tc.param,
+			} {
+				fn, stmt, err := NewExecFunc(ctx, client, query, "randIntRange 1 2")
+				require.NoError(t, err)
+				result := fn(ctx)
+				require.NoError(t, stmt.Close())
+				require.NoError(t, result.Err)
+				require.EqualValues(t, 1, result.RowsAffected)
+			}
+			updated := client.ExecContext(ctx, "UPDATE loadhound_test_rows SET n=2")
+			require.NoError(t, updated.Err)
+			require.EqualValues(t, 1, updated.RowsAffected)
+			rows := client.QueryContext(ctx, "SELECT n FROM loadhound_test_rows WHERE n=2")
+			require.NoError(t, rows.Err)
+			require.EqualValues(t, 1, rows.RowsAffected)
+			timeout, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer stop()
+			require.Error(t, client.QueryContext(timeout, tc.slow).Err)
+			require.ErrorIs(t, timeout.Err(), context.DeadlineExceeded)
+
+			a := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
+			b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1 WHERE 1=" + tc.param, Args: "randIntRange 1 2"}}
+			run := &RunConfig{DbConfig: cfg, WorkflowConfig: &WorkflowConfig{Scenarios: []*ScenarioConfig{a, b}}, OutputConfig: &OutputConfig{ReportConfig: &ReportConfig{}}}
+			logger := zerolog.Nop()
+			require.NoError(t, NewWorkflow(run, &logger).Run(ctx))
+			for _, sc := range []*ScenarioConfig{a, b} {
+				require.Equal(t, "completed", sc.Report.Status)
+				require.EqualValues(t, 6, sc.Report.QueriesTotal)
+				require.EqualValues(t, 6, sc.Report.RowsAffectedTotal)
+			}
+		})
+	}
+}

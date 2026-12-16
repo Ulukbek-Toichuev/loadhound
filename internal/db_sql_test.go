@@ -1,0 +1,297 @@
+/*
+LoadHound — Relentless load testing tool for SQL databases.
+Copyright © 2025 Toichuev Ulukbek t.ulukbek01@gmail.com
+
+Licensed under the MIT License.
+*/
+
+package internal
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
+)
+
+// Exercise database/sql itself, including deferred reads and resource cleanup.
+type testDriver struct {
+	queryStarted                                            chan struct{}
+	pingErr                                                 error
+	opens, closes, prepares, releases, rowsClosed, attempts atomic.Int64
+}
+type testConn struct{ db *testDriver }
+type testStmt struct {
+	db    *testDriver
+	query string
+}
+type testRows struct {
+	db    *testDriver
+	query string
+	read  bool
+}
+
+var driverID atomic.Uint64
+
+func newTestDB() (*DbConfig, *testDriver) {
+	d := new(testDriver)
+	name := fmt.Sprintf("loadhound-test-%d", driverID.Add(1))
+	sql.Register(name, d)
+	return &DbConfig{Driver: name, Dsn: "private-dsn-marker"}, d
+}
+
+func (d *testDriver) Open(string) (driver.Conn, error) {
+	d.opens.Add(1)
+	return &testConn{db: d}, nil
+}
+func (c *testConn) Ping(context.Context) error { return c.db.pingErr }
+func (c *testConn) Begin() (driver.Tx, error)  { return nil, errors.New("unexpected transaction") }
+func (c *testConn) Close() error               { c.db.closes.Add(1); return nil }
+func (c *testConn) Prepare(q string) (driver.Stmt, error) {
+	if q == "SELECT bad_prepare" {
+		return nil, errors.New("prepare failed")
+	}
+	c.db.prepares.Add(1)
+	return &testStmt{db: c.db, query: q}, nil
+}
+func (c *testConn) QueryContext(ctx context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if c.db.queryStarted != nil {
+		close(c.db.queryStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.db.query(q)
+}
+func (c *testConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(3), nil
+}
+func (s *testStmt) NumInput() int                              { return 1 }
+func (s *testStmt) Close() error                               { s.db.releases.Add(1); return nil }
+func (s *testStmt) Exec([]driver.Value) (driver.Result, error) { return driver.RowsAffected(3), nil }
+func (s *testStmt) Query([]driver.Value) (driver.Rows, error)  { return s.db.query(s.query) }
+func (d *testDriver) query(q string) (driver.Rows, error) {
+	n := d.attempts.Add(1)
+	if q == "SELECT fail" || (q == "SELECT partial" && n == 1) {
+		return nil, errors.New("query failed")
+	}
+	return &testRows{db: d, query: q}, nil
+}
+func (r *testRows) Columns() []string { return []string{"number"} }
+func (r *testRows) Close() error {
+	r.db.rowsClosed.Add(1)
+	if r.query == "SELECT close_error" {
+		return errors.New("close failed")
+	}
+	return nil
+}
+
+const readDelay = 15 * time.Millisecond
+
+func (r *testRows) Next(dest []driver.Value) error {
+	if r.read {
+		if r.query == "SELECT late_error" {
+			time.Sleep(readDelay)
+			return errors.New("read failed")
+		}
+		return io.EOF
+	}
+	if r.query == "SELECT slow" {
+		time.Sleep(readDelay)
+	}
+	dest[0] = int64(1)
+	r.read = true
+	return nil
+}
+
+func TestQueryTimingAndDispatch(t *testing.T) {
+	cfg, d := newTestDB()
+	ctx := context.Background()
+	db, err := NewSQLClient(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	for _, args := range []string{"", "randBool"} {
+		for _, tc := range []struct {
+			query   string
+			count   int64
+			failure string
+			delayed bool
+		}{
+			{"SELECT slow", 1, "", true},
+			{"SELECT late_error", 1, "read failed", true},
+			{"SELECT close_error", 1, "close failed", false},
+			{"SELECT fail", 0, "query failed", false},
+			{"UPDATE widgets SET size=1", 3, "", false},
+			{"WITH x AS (SELECT 1) DELETE FROM widgets", 3, "", false},
+			{"INSERT INTO widgets VALUES (1) RETURNING id", 1, "", false},
+		} {
+			t.Run(args+"/"+tc.query, func(t *testing.T) {
+				fn, stmt, err := NewExecFunc(ctx, db, tc.query, args)
+				require.NoError(t, err)
+				result := fn(ctx)
+				if stmt != nil {
+					require.NoError(t, stmt.Close())
+				}
+				require.Equal(t, tc.count, result.RowsAffected)
+				if tc.failure != "" {
+					require.ErrorContains(t, result.Err, tc.failure)
+				} else {
+					require.NoError(t, result.Err)
+				}
+				if tc.delayed {
+					require.GreaterOrEqual(t, result.ResponseTime, readDelay)
+				}
+				if args != "" {
+					require.Len(t, result.Args, 1)
+					require.IsType(t, true, result.Args[0])
+				}
+			})
+		}
+	}
+	require.EqualValues(t, 8, d.rowsClosed.Load())
+	require.EqualValues(t, 7, d.prepares.Load())
+	require.Equal(t, d.prepares.Load(), d.releases.Load())
+}
+
+func TestDetectQueryType(t *testing.T) {
+	for query, expected := range map[string]string{
+		"-- example\n SELECT 1":                                                   "query",
+		"/* header /* nested */ */ SHOW tables":                                   "query",
+		"# comment\nSELECT 1":                                                     "query",
+		"WITH c AS (SELECT 1) UPDATE t SET n=1":                                   "exec",
+		"WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c":                  "query",
+		"WITH RECURSIVE x(n) AS (SELECT 1), y AS (SELECT * FROM x) DELETE FROM t": "exec",
+		"INSERT INTO t VALUES (1) ReTuRnInG id":                                   "query",
+		"UPDATE t SET value='where '' RETURNING x' /* returning */":               "exec",
+		"UPDATE t SET value=$tag$ RETURNING $tag$":                                "exec",
+		"DELETE FROM t WHERE note=\"returning\" -- RETURNING":                     "exec",
+		"INSERT INTO t VALUES (1); -- returning":                                  "exec",
+		"/* only comments */":                                                     "unknown",
+		"":                                                                        "unknown",
+	} {
+		require.Equal(t, expected, DetectQueryType(query), query)
+	}
+}
+
+func testWorkflow(scenarios ...*ScenarioConfig) (*RunConfig, *testDriver) {
+	db, d := newTestDB()
+	return &RunConfig{DbConfig: db, WorkflowConfig: &WorkflowConfig{Scenarios: scenarios}, OutputConfig: &OutputConfig{ReportConfig: &ReportConfig{}}}, d
+}
+
+func TestSQLCleanup(t *testing.T) {
+	ctx := context.Background()
+	cfg, d := newTestDB()
+	d.pingErr = errors.New("ping failed")
+	_, err := NewSQLClient(ctx, cfg)
+	require.ErrorIs(t, err, d.pingErr)
+	require.EqualValues(t, 1, d.closes.Load())
+	d.pingErr = fmt.Errorf("cannot connect to %s", cfg.Dsn)
+	_, err = NewSQLClient(ctx, cfg)
+	require.ErrorContains(t, err, "[redacted]")
+	require.NotContains(t, err.Error(), cfg.Dsn)
+
+	cfg, d = newTestDB()
+	client, err := NewSQLClient(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	logger := zerolog.Nop()
+	scenarios := []*ScenarioConfig{
+		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT ?", Args: "randBool"}},
+		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT bad_prepare", Args: "randBool"}},
+	}
+	_, _, _, err = initScenarios(ctx, &logger, scenarios, client)
+	require.ErrorContains(t, err, "prepare failed")
+	require.EqualValues(t, 1, d.releases.Load())
+	_, _, err = NewExecFunc(ctx, client, "unknown", "randBool")
+	require.ErrorContains(t, err, "unknown query type")
+	require.EqualValues(t, 1, d.prepares.Load())
+}
+
+func TestWorkflowCancellationPreservesReport(t *testing.T) {
+	sc := &ScenarioConfig{Threads: 1, Iterations: 10, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
+	cfg, d := testWorkflow(sc)
+	d.queryStarted = make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	logger := zerolog.Nop()
+	done := make(chan error, 1)
+	go func() { done <- NewWorkflow(cfg, &logger).Run(ctx) }()
+	select {
+	case <-d.queryStarted:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("query never started")
+	}
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NotNil(t, sc.Report)
+	require.Equal(t, "canceled", sc.Report.Status)
+	require.EqualValues(t, 1, sc.Report.QueriesTotal)
+	require.EqualValues(t, 1, sc.Report.ThreadsTotal)
+	require.EqualValues(t, 1, d.closes.Load())
+}
+
+func TestWorkflowOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		query, status string
+		failed        int64
+		wantErr       bool
+	}{
+		{"SELECT 1", "completed", 0, false},
+		{"SELECT partial", "completed_with_errors", 1, false},
+		{"SELECT fail", "failed", 3, true},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			sc := &ScenarioConfig{Threads: 1, Iterations: 3, StatementConfig: &StatementConfig{Query: tc.query}}
+			cfg, d := testWorkflow(sc)
+			var logs bytes.Buffer
+			logger := zerolog.New(&logs).Level(zerolog.TraceLevel)
+			err := NewWorkflow(cfg, &logger).Run(context.Background())
+			if tc.wantErr {
+				require.ErrorContains(t, err, "all 3 queries failed")
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, sc.Report)
+			require.Equal(t, tc.status, sc.Report.Status)
+			require.EqualValues(t, 3, sc.Report.QueriesTotal)
+			require.Equal(t, tc.failed, sc.Report.ErrCount)
+			require.EqualValues(t, 3-tc.failed, bytes.Count(logs.Bytes(), []byte("Query executed successfully")))
+			require.EqualValues(t, tc.failed, bytes.Count(logs.Bytes(), []byte("Query execution failed")))
+			require.NotContains(t, logs.String(), "All scenarios completed successfully")
+			data, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			for _, out := range []string{string(data), logs.String()} {
+				require.NotContains(t, out, cfg.DbConfig.Dsn)
+				require.NotContains(t, out, tc.query)
+			}
+			require.Equal(t, d.opens.Load(), d.closes.Load())
+		})
+	}
+}
+
+func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
+	logger := zerolog.Nop()
+	a := &ScenarioConfig{Threads: 1, Iterations: 2, StatementConfig: &StatementConfig{Query: "SELECT fail"}}
+	b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "UPDATE t SET x=?", Args: "randBool"}}
+	cfg, d := testWorkflow(a, b)
+	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
+	err := NewWorkflow(cfg, &logger).Run(context.Background())
+	require.ErrorContains(t, err, "all 2 queries failed")
+	require.EqualValues(t, 2, a.Report.ErrCount)
+	require.EqualValues(t, 6, b.Report.QueriesTotal)
+	require.EqualValues(t, 2, b.Report.ThreadsTotal)
+	require.EqualValues(t, 18, b.Report.RowsAffectedTotal)
+	require.Equal(t, d.prepares.Load(), d.releases.Load())
+	require.Equal(t, d.opens.Load(), d.closes.Load())
+	cfg.OutputConfig = nil
+	require.Error(t, NewWorkflow(cfg, &logger).Run(context.Background()))
+}

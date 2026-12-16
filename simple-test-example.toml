@@ -6,7 +6,7 @@ dsn="postgres://postgres:passwd@localhost:5432/loadhound_db?sslmode=disable"
 max_open_connections=2
 max_idle_connections=2
 conn_max_idle_time="1m"
-conn_max_lifetime="1m"
+conn_max_life_time="1m"
 
 [workflow]
 [[workflow.scenarios]]
