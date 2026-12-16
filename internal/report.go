@@ -11,11 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/fatih/color"
 )
 
+const reportSchemaVersion = 1
+
 type Report struct {
+	StopReason        string           `json:"stop_reason"`
+	Metrics           reportMetrics    `json:"metrics"`
 	Status            string           `json:"status"`
 	Duration          string           `json:"scenario_duration"`
 	ThreadsTotal      int64            `json:"threads_total"`
@@ -29,10 +34,53 @@ type Report struct {
 	P50               latency          `json:"p50_resp_time"`
 	P90               latency          `json:"p90_resp_time"`
 	P95               latency          `json:"p95_resp_time"`
+	P99               latency          `json:"p99_resp_time"`
 	RowsAffectedTotal int64            `json:"affected_rows"`
 	ErrCount          int64            `json:"err_total"`
 	TopErrors         []string         `json:"top_errors"`
 	TopErrorCounts    map[string]int64 `json:"top_error_counts"`
+}
+
+// Numeric values retain the precision of the result before display formatting.
+// A nil percentage or timing encodes as null, distinct from a measured zero.
+type reportMetrics struct {
+	DurationMS       float64   `json:"duration_ms"`
+	QPS              float64   `json:"qps"`
+	SuccessRatePct   *float64  `json:"success_rate_pct"`
+	FailedRatePct    *float64  `json:"failed_rate_pct"`
+	SuccessfulTotal  int64     `json:"successful_total"`
+	RowsRead         int64     `json:"rows_read"`
+	RowsAffected     int64     `json:"rows_affected"`
+	LatencyAllMS     latencyMS `json:"latency_all_ms"`
+	LatencySuccessMS latencyMS `json:"latency_success_ms"`
+}
+
+type latencyMS struct {
+	Count uint64   `json:"count"`
+	Min   *float64 `json:"min"`
+	Max   *float64 `json:"max"`
+	P50   *float64 `json:"p50"`
+	P90   *float64 `json:"p90"`
+	P95   *float64 `json:"p95"`
+	P99   *float64 `json:"p99"`
+}
+
+func milliseconds(d time.Duration) float64 {
+	return float64(d) / float64(time.Millisecond)
+}
+
+func numericLatency(s *LatencyStats) latencyMS {
+	if s == nil {
+		return latencyMS{}
+	}
+	ms := func(d time.Duration) *float64 {
+		value := milliseconds(d)
+		return &value
+	}
+	return latencyMS{
+		Count: s.Count, Min: ms(s.Min), Max: ms(s.Max),
+		P50: ms(s.P50), P90: ms(s.P90), P95: ms(s.P95), P99: ms(s.P99),
+	}
 }
 
 // The zero value represents a missing sample. A measured zero is "0s".
@@ -55,6 +103,12 @@ func (v latency) String() string {
 // The file format is a projection of the result. Keep configuration inputs
 // such as DSNs and SQL out of the document by construction.
 type reportDocument struct {
+	SchemaVersion    int    `json:"schema_version"`
+	LoadHoundVersion string `json:"loadhound_version"`
+	Pool             struct {
+		WaitCount      int64   `json:"wait_count"`
+		WaitDurationMS float64 `json:"wait_duration_ms"`
+	} `json:"pool"`
 	DB struct {
 		Driver   string       `json:"driver"`
 		ConnPool *ConnPoolCfg `json:"conn_pool"`
@@ -90,14 +144,13 @@ func GenerateReport(result *RunResult, output *OutputConfig) error {
 	if !reportCfg.ToConsole && !reportCfg.ToFile {
 		return nil
 	}
-	doc := newReportDocument(result, output)
 	if reportCfg.ToConsole {
-		printColorReport(doc.Workflow.Scenarios)
+		printColorReport(result)
 	}
 	if !reportCfg.ToFile {
 		return nil
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	data, err := json.MarshalIndent(newReportDocument(result, output), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -110,7 +163,9 @@ func GenerateReport(result *RunResult, output *OutputConfig) error {
 }
 
 func newReportDocument(result *RunResult, output *OutputConfig) reportDocument {
-	doc := reportDocument{Output: output}
+	doc := reportDocument{SchemaVersion: reportSchemaVersion, LoadHoundVersion: Version, Output: output}
+	doc.Pool.WaitCount = result.Pool.WaitCount
+	doc.Pool.WaitDurationMS = milliseconds(result.Pool.WaitDuration)
 	doc.DB.Driver = result.Driver
 	doc.DB.ConnPool = result.ConnPool
 	doc.Workflow.Scenarios = make([]scenarioReport, len(result.Scenarios))
@@ -132,6 +187,7 @@ func newReportDocument(result *RunResult, output *OutputConfig) reportDocument {
 
 func formatReport(sc ScenarioResult) Report {
 	report := Report{
+		StopReason:        sc.StopReason,
 		Status:            sc.Status,
 		Duration:          sc.Elapsed.String(),
 		ThreadsTotal:      sc.ThreadsTotal,
@@ -144,6 +200,19 @@ func formatReport(sc ScenarioResult) Report {
 		ErrCount:          sc.ErrCount,
 		TopErrors:         sc.TopErrors,
 		TopErrorCounts:    sc.TopErrorCounts,
+		Metrics: reportMetrics{
+			DurationMS:       milliseconds(sc.Elapsed),
+			QPS:              sc.QPS,
+			SuccessfulTotal:  sc.SuccessfulTotal,
+			RowsRead:         sc.RowsRead,
+			RowsAffected:     sc.RowsAffected,
+			LatencyAllMS:     numericLatency(sc.Latency),
+			LatencySuccessMS: numericLatency(sc.SuccessLatency),
+		},
+	}
+	if sc.QueriesTotal > 0 {
+		report.Metrics.SuccessRatePct = &sc.SuccessRate
+		report.Metrics.FailedRatePct = &sc.FailedRate
 	}
 	if sample := sc.Latency; sample != nil {
 		report.RespMin = latency(sample.Min.String())
@@ -151,40 +220,43 @@ func formatReport(sc ScenarioResult) Report {
 		report.P50 = latency(sample.P50.String())
 		report.P90 = latency(sample.P90.String())
 		report.P95 = latency(sample.P95.String())
+		report.P99 = latency(sample.P99.String())
 	}
 	return report
 }
 
-func printColorReport(scenarios []scenarioReport) {
+func printColorReport(result *RunResult) {
 	bold := color.New(color.Bold).SprintFunc()
 	green := color.New(color.FgGreen).SprintFunc()
 	cyan := color.New(color.FgCyan).SprintFunc()
 
+	printLatency := func(label string, s *LatencyStats) {
+		if s == nil {
+			fmt.Printf("%s (n=0): N/A\n", label)
+			return
+		}
+		fmt.Printf("%s (n=%d) - min: %s  max: %s\n", label, s.Count, cyan(s.Min), cyan(s.Max))
+		fmt.Printf("  p50: %s  p90: %s  p95: %s  p99: %s\n",
+			cyan(s.P50), cyan(s.P90), cyan(s.P95), cyan(s.P99))
+	}
+
 	fmt.Print(bold("\n========== LoadHound Report ==========\n"))
-	for _, sc := range scenarios {
-		report := sc.Report
+	fmt.Printf("pool waits: %s  total wait time: %s\n", cyan(result.Pool.WaitCount), cyan(result.Pool.WaitDuration))
+	for _, report := range result.Scenarios {
 		fmt.Println()
-		fmt.Println(bold(fmt.Sprintf("Name: %s", sc.Name)))
-
-		fmt.Printf("status: %s\n", report.Status)
-		fmt.Printf("duration: %s\n", cyan(report.Duration))
-
-		fmt.Printf("queries total: %s success_rate: %s failed_rate: %s\n",
-			cyan(report.QueriesTotal),
-			cyan(report.SuccessRate),
-			cyan(report.FailedRate))
-
-		fmt.Printf("qps: %s affected rows: %s\n",
-			cyan(report.QPS),
-			cyan(report.RowsAffectedTotal))
-
-		fmt.Printf("response time - min: %s  max: %s\n",
-			cyan(report.RespMin),
-			cyan(report.RespMax))
-		fmt.Printf("response time - p50: %s  p90: %s  p95: %s\n",
-			cyan(report.P50),
-			cyan(report.P90),
-			cyan(report.P95))
+		fmt.Println(bold(fmt.Sprintf("Name: %s", report.Name)))
+		fmt.Printf("status: %s  stop reason: %s\n", report.Status, report.StopReason)
+		fmt.Printf("duration: %s\n", cyan(report.Elapsed))
+		fmt.Printf("queries total: %s  successful: %s  qps: %s\n",
+			cyan(report.QueriesTotal), cyan(report.SuccessfulTotal), cyan(fmt.Sprintf("%.2f", report.QPS)))
+		if report.QueriesTotal > 0 {
+			fmt.Printf("success_rate: %.2f%%  failed_rate: %.2f%%\n", report.SuccessRate, report.FailedRate)
+		} else {
+			fmt.Println("success_rate: N/A  failed_rate: N/A")
+		}
+		fmt.Printf("rows read: %s  rows affected: %s\n", cyan(report.RowsRead), cyan(report.RowsAffected))
+		printLatency("all attempts", report.Latency)
+		printLatency("successful attempts", report.SuccessLatency)
 		fmt.Println()
 
 		fmt.Println(bold("Thread"))

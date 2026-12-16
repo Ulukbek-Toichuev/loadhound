@@ -267,22 +267,39 @@ a new `loadhound_<UTC timestamp>_<suffix>.log` in the working directory.
 
 Each scenario has a result at `workflow.scenarios[i].report`. File output creates
 a new `loadhound_report_<UTC timestamp>_<suffix>.json` in the working directory.
-Filenames use UTC digits without colons and an exclusive suffix. LoadHound omits the
-configured DSN and SQL text from the report and log fields. Check database error
-messages for sensitive values before sharing results.
+The filename combines a UTC timestamp without colons and a unique suffix.
 
-- `threads_total` counts launched workers. `threads` in the configuration is the requested count.
-- `qps` includes successful and failed attempts over the actual scenario duration, including ramp-up and pacing.
-- Latency includes waiting for a connection and reading and closing the result set. It excludes argument generation and pacing. Per-worker t-digests are merged to estimate p50, p90 and p95 across all attempts. Min and max are tracked directly.
-- `affected_rows` counts rows read for row-returning statements and affected rows for other statements.
-- With no samples, latency fields are `null` in JSON and `N/A` in the console.
+The root contains `schema_version` (integer `1`), `loadhound_version` (the same
+string as `-version`), `db`, `workflow`, `output` and `pool`. Reports from v0.2.1
+have no schema version. Existing keys retain their types and meanings. Readers
+that reject unknown fields need to allow the additions.
+
+The shared pool is measured once, from the end of statement preparation until
+all scenarios finish. `pool.wait_count` counts waits for a connection and
+`pool.wait_duration_ms` sums time spent waiting across workers. Concurrent
+waits can add up to more than the elapsed run time.
+
+- `stop_reason` records whether the scenario reached its iteration limit (`iterations`), reached its time limit (`duration`) or was interrupted (`canceled`). The outcome is recorded separately in `status`.
+- `threads_total` counts launched workers. The configured `threads` is the requested count.
+- `metrics.duration_ms` includes ramp-up and pacing. `metrics.qps` divides all attempts, including failures, by elapsed seconds. The original `qps` is still a string rounded to two decimals.
+- `metrics.failed_rate_pct` and `metrics.success_rate_pct` are percentages from 0 to 100. Both are `null` when no queries ran. `metrics.successful_total` counts successful attempts.
+- `metrics.latency_all_ms` includes failures. `metrics.latency_success_ms` excludes them. Both include connection waits, execution, reading and closing rows, and exclude argument generation and pacing.
+- Each distribution has a sample count, exact min and max, and p50, p90, p95 and p99 estimated from merged worker t-digests. With few samples a single query can strongly influence p99. The string fields such as `p99_resp_time` describe all attempts.
+- Numeric durations use milliseconds and preserve fractional values. An empty distribution has `count: 0` and `null` timings (`N/A` in the console). A measured zero is `0`.
+- `metrics.rows_read` includes rows from `RETURNING` and rows read before a later error. `metrics.rows_affected` counts changes reported by `Exec`. The legacy `affected_rows` is their sum.
 - `top_errors` lists up to five errors in descending frequency, sorted by text on ties. `top_error_counts` contains their frequencies.
+
+LoadHound omits the DSN, SQL text and generated parameter values from structured
+report and log fields. It masks verbatim echoes of these inputs in query errors.
+Drivers can still return fragments or reformatted values. Review messages before
+sharing results.
 
 The following example shows the `report` object for a completed scenario.
 
 ```json
 {
   "status": "completed",
+  "stop_reason": "iterations",
   "scenario_duration": "15s",
   "threads_total": 2,
   "iterations_total": 30,
@@ -295,10 +312,26 @@ The following example shows the `report` object for a completed scenario.
   "p50_resp_time": "3ms",
   "p90_resp_time": "5ms",
   "p95_resp_time": "8ms",
+  "p99_resp_time": "8.71ms",
   "affected_rows": 90,
   "err_total": 0,
   "top_errors": [],
-  "top_error_counts": {}
+  "top_error_counts": {},
+  "metrics": {
+    "duration_ms": 15000,
+    "qps": 2,
+    "success_rate_pct": 100,
+    "failed_rate_pct": 0,
+    "successful_total": 30,
+    "rows_read": 90,
+    "rows_affected": 0,
+    "latency_all_ms": {
+      "count": 30, "min": 1, "max": 9, "p50": 3, "p90": 5, "p95": 8, "p99": 8.71
+    },
+    "latency_success_ms": {
+      "count": 30, "min": 1, "max": 9, "p50": 3, "p90": 5, "p95": 8, "p99": 8.71
+    }
+  }
 }
 ```
 
@@ -324,6 +357,7 @@ return a nonzero exit code.
 go test ./...
 go test -race -coverprofile=cover.out ./...
 go tool cover -func=cover.out
+go test -run '^$' -bench BenchmarkMetric -benchmem -count=5 ./internal
 ```
 
 The race detector needs cgo and a compatible C compiler. The regular tests

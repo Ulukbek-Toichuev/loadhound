@@ -36,25 +36,30 @@ func TestDatabaseIntegration(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
 			require.NoError(t, client.ExecContext(ctx, "CREATE TEMPORARY TABLE loadhound_test_rows (n INTEGER)").Err)
-			for _, query := range []string{
-				"INSERT INTO loadhound_test_rows (n) VALUES (" + tc.param + ")",
-				"SELECT n FROM loadhound_test_rows WHERE n=" + tc.param,
+			for _, op := range []struct {
+				query          string
+				read, affected int64
+			}{
+				{"INSERT INTO loadhound_test_rows (n) VALUES (" + tc.param + ")", 0, 1},
+				{"SELECT n FROM loadhound_test_rows WHERE n=" + tc.param, 1, 0},
 			} {
-				plan, err := compileStatement(&StatementConfig{Query: query, Args: "randIntRange 1 2"}, ".")
+				plan, err := compileStatement(&StatementConfig{Query: op.query, Args: "randIntRange 1 2"}, ".")
 				require.NoError(t, err)
 				stmt, err := plan.bind(ctx, client, 0)
 				require.NoError(t, err)
 				result := stmt.Fn(ctx)
 				require.NoError(t, stmt.Close())
 				require.NoError(t, result.Err)
-				require.EqualValues(t, 1, result.RowsAffected)
+				require.Equal(t, op.read, result.RowsRead)
+				require.Equal(t, op.affected, result.RowsAffected)
 			}
 			updated := client.ExecContext(ctx, "UPDATE loadhound_test_rows SET n=2")
 			require.NoError(t, updated.Err)
 			require.EqualValues(t, 1, updated.RowsAffected)
 			rows := client.QueryContext(ctx, "SELECT n FROM loadhound_test_rows WHERE n=2")
 			require.NoError(t, rows.Err)
-			require.EqualValues(t, 1, rows.RowsAffected)
+			require.EqualValues(t, 1, rows.RowsRead)
+			require.Zero(t, rows.RowsAffected)
 			timeout, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 			defer stop()
 			require.Error(t, client.QueryContext(timeout, tc.slow).Err)
@@ -71,6 +76,9 @@ func TestDatabaseIntegration(t *testing.T) {
 				require.Equal(t, "completed", sc.Status)
 				require.EqualValues(t, 6, sc.QueriesTotal)
 				require.EqualValues(t, 6, sc.RowsAffectedTotal)
+				require.EqualValues(t, 6, sc.RowsRead)
+				require.Zero(t, sc.RowsAffected)
+				require.EqualValues(t, 6, sc.SuccessLatency.Count)
 			}
 		})
 	}

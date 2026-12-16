@@ -18,6 +18,10 @@ const (
 	statusFailed              = "failed"
 	statusEmpty               = "empty"
 	statusCanceled            = "canceled"
+
+	stopIterations = "iterations"
+	stopDuration   = "duration"
+	stopCanceled   = "canceled"
 )
 
 // RunResult is a snapshot in configuration order. It holds no live workers,
@@ -25,22 +29,34 @@ const (
 type RunResult struct {
 	Driver    string
 	ConnPool  *ConnPoolCfg
+	Pool      PoolStats
 	Scenarios []ScenarioResult
+}
+
+// PoolStats covers the shared pool during scenario execution only.
+type PoolStats struct {
+	WaitCount    int64
+	WaitDuration time.Duration
 }
 
 // ScenarioResult keeps numeric measurements independent of report formatting.
 type ScenarioResult struct {
 	Name              string
 	Status            string
+	StopReason        string
 	Elapsed           time.Duration
 	ThreadsTotal      int64
 	IterationsTotal   int64
 	QueriesTotal      int64
+	SuccessfulTotal   int64
 	QPS               float64
-	SuccessRate       float64 // Percentage of all attempts.
-	FailedRate        float64 // Percentage of all attempts.
-	Latency           *LatencyStats
-	RowsAffectedTotal int64
+	SuccessRate       float64       // Percentage of all attempts.
+	FailedRate        float64       // Percentage of all attempts.
+	Latency           *LatencyStats // All attempts, including errors.
+	SuccessLatency    *LatencyStats
+	RowsRead          int64
+	RowsAffected      int64
+	RowsAffectedTotal int64 // Legacy sum of rows read and affected.
 	ErrCount          int64
 	TopErrors         []string
 	TopErrorCounts    map[string]int64
@@ -55,9 +71,34 @@ type scenarioSettings struct {
 	statementName, pathToQuery, args string
 }
 
-// LatencyStats describes all attempts. A nil Latency denotes no samples.
+// A nil *LatencyStats denotes no samples. A measured zero is a valid duration.
 type LatencyStats struct {
-	Min, Max, P50, P90, P95 time.Duration
+	Count                        uint64
+	Min, Max, P50, P90, P95, P99 time.Duration
+}
+
+func (d latencyDistribution) stats() *LatencyStats {
+	if d.digest.Count() == 0 {
+		return nil
+	}
+	// Interpolation at the tails can extend past the observed range. Bound
+	// the estimate before converting to nanoseconds, even at MaxInt64.
+	quantile := func(p float64) time.Duration {
+		value := d.digest.Quantile(p)
+		if value >= float64(d.max) {
+			return d.max
+		}
+		return max(d.min, time.Duration(value))
+	}
+	return &LatencyStats{
+		Count: d.digest.Count(),
+		Min:   d.min,
+		Max:   d.max,
+		P50:   quantile(.50),
+		P90:   quantile(.90),
+		P95:   quantile(.95),
+		P99:   quantile(.99),
+	}
 }
 
 func newRunResult(db *DbConfig, scenarios []preparedScenario) *RunResult {
@@ -77,7 +118,8 @@ func newRunResult(db *DbConfig, scenarios []preparedScenario) *RunResult {
 func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 	stmt := cfg.StatementConfig
 	r := ScenarioResult{
-		Name: cfg.Name,
+		Name:       cfg.Name,
+		StopReason: stopIterations,
 		settings: scenarioSettings{
 			iterations:    cfg.Iterations,
 			threads:       cfg.Threads,
@@ -92,16 +134,32 @@ func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 		ThreadsTotal:      m.ThreadsTotal,
 		IterationsTotal:   m.IterationsTotal,
 		QueriesTotal:      m.QueriesTotal,
+		SuccessfulTotal:   m.QueriesTotal - m.ErrorsTotal,
+		Latency:           m.all.stats(),
 		QPS:               m.GetQPS(),
 		SuccessRate:       m.GetSuccessRate(),
 		FailedRate:        m.GetFailedRate(),
-		RowsAffectedTotal: m.RowsAffected,
+		RowsRead:          m.RowsRead,
+		RowsAffected:      m.RowsAffected,
+		RowsAffectedTotal: m.RowsRead + m.RowsAffected,
 		ErrCount:          m.ErrorsTotal,
 		TopErrors:         getTopErrors(m.ErrMap),
 		TopErrorCounts:    make(map[string]int64),
 	}
+	if m.ErrorsTotal == 0 && r.Latency != nil {
+		// Identical samples should have identical estimates, even when the
+		// two digests happened to compress their centroids differently.
+		success := *r.Latency
+		r.SuccessLatency = &success
+	} else {
+		r.SuccessLatency = m.success.stats()
+	}
+	if cfg.Duration > 0 {
+		r.StopReason = stopDuration
+	}
 	switch {
 	case m.Canceled:
+		r.StopReason = stopCanceled
 		r.Status = statusCanceled
 	case m.QueriesTotal == 0:
 		r.Status = statusEmpty
@@ -114,15 +172,6 @@ func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 	}
 	for _, msg := range r.TopErrors {
 		r.TopErrorCounts[msg] = m.ErrMap[msg]
-	}
-	if m.Td.Count() > 0 {
-		r.Latency = &LatencyStats{
-			Min: m.MinResponse,
-			Max: m.MaxResponse,
-			P50: time.Duration(m.Td.Quantile(.50)),
-			P90: time.Duration(m.Td.Quantile(.90)),
-			P95: time.Duration(m.Td.Quantile(.95)),
-		}
 	}
 	return r
 }

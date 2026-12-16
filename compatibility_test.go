@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,7 +85,13 @@ query="DELETE FROM %s"
 			for _, status := range []string{"completed_with_errors", "completed", "empty"} {
 				require.Contains(t, output, "status: "+status)
 			}
-			require.Contains(t, output, "N/A")
+			require.Contains(t, output, "all attempts (n=3)")
+			require.Contains(t, output, "successful attempts (n=2)")
+			require.Contains(t, output, "successful attempts (n=0): N/A")
+			require.Contains(t, output, "p99:")
+			require.Contains(t, output, "rows read:")
+			require.Contains(t, output, "rows affected:")
+			require.Equal(t, 1, strings.Count(output, "pool waits:"))
 			require.NotContains(t, output, "private-test-marker")
 			require.NotContains(t, output, "DELETE FROM")
 			require.Len(t, files, 1)
@@ -101,6 +108,20 @@ func checkLegacyReport(t *testing.T, path string) {
 	require.NoError(t, err)
 	var doc map[string]any
 	require.NoError(t, json.Unmarshal(data, &doc))
+	require.NotContains(t, string(data), "private-test-marker")
+	require.NotContains(t, string(data), "DELETE FROM")
+	require.Equal(t, float64(1), doc["schema_version"])
+	require.Equal(t, version, doc["loadhound_version"])
+	pool, ok := doc["pool"].(map[string]any)
+	require.True(t, ok)
+	for _, k := range []string{"wait_count", "wait_duration_ms"} {
+		value, ok := pool[k].(float64)
+		require.True(t, ok, k)
+		require.GreaterOrEqual(t, value, 0.0)
+	}
+	delete(doc, "schema_version")
+	delete(doc, "loadhound_version")
+	delete(doc, "pool")
 	workflow, ok := doc["workflow"].(map[string]any)
 	require.True(t, ok)
 	scenarios, ok := workflow["scenarios"].([]any)
@@ -111,6 +132,10 @@ func checkLegacyReport(t *testing.T, path string) {
 		require.True(t, ok)
 		report, ok := scenario["report"].(map[string]any)
 		require.True(t, ok)
+		checkNumericReport(t, report)
+		delete(report, "metrics")
+		delete(report, "stop_reason")
+		delete(report, "p99_resp_time")
 		qps, ok := report["qps"].(string)
 		require.True(t, ok)
 		require.Regexp(t, `^[0-9]+\.[0-9]{2}$`, qps)
@@ -133,4 +158,63 @@ func checkLegacyReport(t *testing.T, path string) {
 	normalized, err := json.Marshal(doc)
 	require.NoError(t, err)
 	require.JSONEq(t, string(expected), string(normalized))
+}
+
+// Validate each addition before comparing the remaining fields with v0.2.1.
+func checkNumericReport(t *testing.T, report map[string]any) {
+	t.Helper()
+	m, ok := report["metrics"].(map[string]any)
+	require.True(t, ok)
+	total, ok := report["queries_total"].(float64)
+	require.True(t, ok)
+	failed, ok := report["err_total"].(float64)
+	require.True(t, ok)
+	success := total - failed
+	require.Equal(t, success, m["successful_total"])
+	require.Equal(t, success, m["rows_affected"])
+	require.Equal(t, 0.0, m["rows_read"])
+	duration, err := time.ParseDuration(fmt.Sprint(report["scenario_duration"]))
+	require.NoError(t, err)
+	require.Equal(t, float64(duration)/1e6, m["duration_ms"])
+	var qps float64
+	if duration > 0 {
+		qps = total / duration.Seconds()
+	}
+	require.Equal(t, qps, m["qps"])
+	require.Equal(t, fmt.Sprintf("%.2f", qps), report["qps"])
+	if total == 0 {
+		require.Equal(t, "duration", report["stop_reason"])
+		for _, k := range []string{"success_rate_pct", "failed_rate_pct"} {
+			require.Contains(t, m, k)
+			require.Nil(t, m[k])
+		}
+	} else {
+		require.Equal(t, "iterations", report["stop_reason"])
+		require.InDelta(t, success/total*100, m["success_rate_pct"], 1e-12)
+		require.InDelta(t, failed/total*100, m["failed_rate_pct"], 1e-12)
+	}
+	for key, count := range map[string]float64{"latency_all_ms": total, "latency_success_ms": success} {
+		dist, ok := m[key].(map[string]any)
+		require.True(t, ok, key)
+		require.Equal(t, count, dist["count"])
+		for _, k := range []string{"min", "max", "p50", "p90", "p95", "p99"} {
+			require.Contains(t, dist, k)
+			if count == 0 {
+				require.Nil(t, dist[k])
+				continue
+			}
+			value, ok := dist[k].(float64)
+			require.True(t, ok, k)
+			require.GreaterOrEqual(t, value, 0.0)
+			if key == "latency_all_ms" {
+				elapsed, err := time.ParseDuration(fmt.Sprint(report[k+"_resp_time"]))
+				require.NoError(t, err)
+				require.Equal(t, float64(elapsed)/1e6, value)
+			}
+		}
+	}
+	require.Contains(t, report, "p99_resp_time")
+	if total == 0 {
+		require.Nil(t, report["p99_resp_time"])
+	}
 }

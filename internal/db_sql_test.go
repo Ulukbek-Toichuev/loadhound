@@ -80,7 +80,12 @@ func (c *testConn) ExecContext(context.Context, string, []driver.NamedValue) (dr
 func (s *testStmt) NumInput() int                              { return 1 }
 func (s *testStmt) Close() error                               { s.db.releases.Add(1); return nil }
 func (s *testStmt) Exec([]driver.Value) (driver.Result, error) { return driver.RowsAffected(3), nil }
-func (s *testStmt) Query([]driver.Value) (driver.Rows, error)  { return s.db.query(s.query) }
+func (s *testStmt) Query(args []driver.Value) (driver.Rows, error) {
+	if s.query == "SELECT private_sql_marker, ?" {
+		return nil, fmt.Errorf("driver echoed private-dsn-marker SQL %s value '%v'", s.query, args[0])
+	}
+	return s.db.query(s.query)
+}
 func (d *testDriver) query(q string) (driver.Rows, error) {
 	n := d.attempts.Add(1)
 	if q == "SELECT fail" || (q == "SELECT partial" && n == 1) {
@@ -123,18 +128,18 @@ func TestQueryTimingAndDispatch(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	for _, args := range []string{"", "randBool"} {
 		for _, tc := range []struct {
-			query   string
-			count   int64
-			failure string
-			delayed bool
+			query          string
+			read, affected int64
+			failure        string
+			delayed        bool
 		}{
-			{"SELECT slow", 1, "", true},
-			{"SELECT late_error", 1, "read failed", true},
-			{"SELECT close_error", 1, "close failed", false},
-			{"SELECT fail", 0, "query failed", false},
-			{"UPDATE widgets SET size=1", 3, "", false},
-			{"WITH x AS (SELECT 1) DELETE FROM widgets", 3, "", false},
-			{"INSERT INTO widgets VALUES (1) RETURNING id", 1, "", false},
+			{"SELECT slow", 1, 0, "", true},
+			{"SELECT late_error", 1, 0, "read failed", true},
+			{"SELECT close_error", 1, 0, "close failed", false},
+			{"SELECT fail", 0, 0, "query failed", false},
+			{"UPDATE widgets SET size=1", 0, 3, "", false},
+			{"WITH x AS (SELECT 1) DELETE FROM widgets", 0, 3, "", false},
+			{"INSERT INTO widgets VALUES (1) RETURNING id", 1, 0, "", false},
 		} {
 			t.Run(args+"/"+tc.query, func(t *testing.T) {
 				stmt, err := compileStatement(&StatementConfig{Query: tc.query, Args: args}, ".")
@@ -143,7 +148,8 @@ func TestQueryTimingAndDispatch(t *testing.T) {
 				require.NoError(t, err)
 				result := executor.Fn(ctx)
 				require.NoError(t, executor.Close())
-				require.Equal(t, tc.count, result.RowsAffected)
+				require.Equal(t, tc.read, result.RowsRead)
+				require.Equal(t, tc.affected, result.RowsAffected)
 				if tc.failure != "" {
 					require.ErrorContains(t, result.Err, tc.failure)
 				} else {
@@ -260,6 +266,9 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &doc))
 	require.Len(t, doc.Workflow.Scenarios, 1)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.Status)
+	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.StopReason)
+	require.EqualValues(t, 1, doc.Workflow.Scenarios[0].Report.Metrics.LatencyAllMS.Count)
+	require.Equal(t, latencyMS{}, doc.Workflow.Scenarios[0].Report.Metrics.LatencySuccessMS)
 	require.EqualValues(t, 1, doc.Workflow.Scenarios[0].Report.QueriesTotal)
 }
 
@@ -288,6 +297,8 @@ func TestWorkflowOutcome(t *testing.T) {
 			require.Len(t, result.Scenarios, 1)
 			outcome := result.Scenarios[0]
 			require.Equal(t, tc.status, outcome.Status)
+			require.Equal(t, "iterations", outcome.StopReason)
+			require.Equal(t, 3-tc.failed, outcome.SuccessfulTotal)
 			require.EqualValues(t, 3, outcome.QueriesTotal)
 			require.Equal(t, tc.failed, outcome.ErrCount)
 			require.EqualValues(t, 3-tc.failed, bytes.Count(logs.Bytes(), []byte("Query executed successfully")))
@@ -318,6 +329,8 @@ func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
 	require.EqualValues(t, 6, result.Scenarios[1].QueriesTotal)
 	require.EqualValues(t, 2, result.Scenarios[1].ThreadsTotal)
 	require.EqualValues(t, 18, result.Scenarios[1].RowsAffectedTotal)
+	require.EqualValues(t, 18, result.Scenarios[1].RowsAffected)
+	require.Zero(t, result.Scenarios[1].RowsRead)
 	require.Equal(t, d.prepares.Load(), d.releases.Load())
 	require.Equal(t, d.opens.Load(), d.closes.Load())
 	cfg.OutputConfig = nil
@@ -327,4 +340,12 @@ func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
 	require.Len(t, silent.Scenarios, 2)
 	require.Equal(t, "failed", silent.Scenarios[0].Status)
 	require.Equal(t, "completed", silent.Scenarios[1].Status)
+}
+
+func TestDriverErrorPreservesCauseAndUnrelatedText(t *testing.T) {
+	cause := errors.New("1062: duplicate entry '1' for key 'x1', value 1")
+	masked := driverError(cause, "", "", []any{1, ""})
+	require.ErrorIs(t, masked, cause)
+	require.EqualError(t, masked, "1062: duplicate entry '[redacted]' for key 'x1', value [redacted]")
+	require.Same(t, cause, driverError(cause, "", "", []any{2, "missing"}))
 }

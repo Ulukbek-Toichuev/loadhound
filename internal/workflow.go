@@ -50,14 +50,24 @@ func (w *Workflow) Run(ctx context.Context) (result *RunResult, runErr error) {
 	}
 	defer func() { runErr = errors.Join(runErr, closeScenarios(scenarios)) }()
 
+	return w.runScenarios(ctx, client, scenarios)
+}
+
+func (w *Workflow) runScenarios(ctx context.Context, client *SQLClient, scenarios []preparedScenario) (*RunResult, error) {
 	g, runCtx := errgroup.WithContext(ctx)
+	before := client.DB.Stats()
 	start := time.Now()
 	for _, sc := range scenarios {
 		g.Go(func() error { return sc.runner.Run(runCtx) })
 	}
-	runErr = g.Wait()
+	runErr := g.Wait()
 	elapsed := time.Since(start)
-	result = newRunResult(&w.plan.db, scenarios)
+	after := client.DB.Stats()
+	result := newRunResult(&w.plan.db, scenarios)
+	result.Pool = PoolStats{
+		WaitCount:    after.WaitCount - before.WaitCount,
+		WaitDuration: after.WaitDuration - before.WaitDuration,
+	}
 	var queries, failed int64
 	for i, sc := range result.Scenarios {
 		queries += sc.QueriesTotal

@@ -46,7 +46,8 @@ func TestScenarioAggregation(t *testing.T) {
 	require.Equal(t, map[string]int64{"A": 7, "B": 3}, result.TopErrorCounts)
 	require.Equal(t, "1ms", result.Latency.Min.String())
 	require.Equal(t, "5ms", result.Latency.Max.String())
-	require.EqualValues(t, 10, m.Td.Count())
+	require.EqualValues(t, 10, result.Latency.Count)
+	require.Nil(t, result.SuccessLatency)
 	snap := m.GetSnapshot()
 	require.Equal(t, m.ThreadsTotal, snap.ThreadsTotal)
 	require.Equal(t, m.GetQPS(), snap.GetQPS())
@@ -69,6 +70,8 @@ func TestDurationStopsDuringRamp(t *testing.T) {
 	require.Len(t, run.Scenarios, 1)
 	result := run.Scenarios[0]
 	require.Equal(t, "empty", result.Status)
+	require.Equal(t, "duration", result.StopReason)
+	require.Nil(t, result.SuccessLatency)
 	require.Nil(t, result.Latency)
 	require.NoError(t, GenerateReport(run, cfg.OutputConfig))
 	report := formatReport(result)
@@ -78,7 +81,7 @@ func TestDurationStopsDuringRamp(t *testing.T) {
 	require.NoError(t, err)
 	var fields map[string]any
 	require.NoError(t, json.Unmarshal(b, &fields))
-	for _, key := range []string{"min_resp_time", "max_resp_time", "p50_resp_time", "p90_resp_time", "p95_resp_time"} {
+	for _, key := range []string{"min_resp_time", "max_resp_time", "p50_resp_time", "p90_resp_time", "p95_resp_time", "p99_resp_time"} {
 		require.Contains(t, fields, key)
 		require.Nil(t, fields[key])
 	}

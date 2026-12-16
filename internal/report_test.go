@@ -8,8 +8,10 @@ Licensed under the MIT License.
 package internal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -109,4 +111,58 @@ func TestLogLevelsAreLocal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, zerolog.Disabled, off.GetLevel())
 	require.NoError(t, off.Close())
+}
+
+func TestJSONAllFailedKeepsMissingSuccessSeparateFromZero(t *testing.T) {
+	m, err := NewMetric()
+	require.NoError(t, err)
+	start := time.Unix(10, 0)
+	m.SetStartTime(start)
+	require.NoError(t, m.SubmitQueryResult(&QueryResult{
+		Err: errors.New("query failed"), ResponseTime: time.Nanosecond, RowsRead: 1,
+	}))
+	m.SetStopTime(start.Add(1250 * time.Microsecond))
+	r := newScenarioResult(&ScenarioConfig{StatementConfig: &StatementConfig{}}, m)
+	require.Equal(t, "failed", r.Status)
+	require.Nil(t, r.SuccessLatency)
+	report := formatReport(r)
+	require.Equal(t, "1ns", report.P99.String())
+	data, err := json.Marshal(report.Metrics)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"duration_ms": 1.25, "qps": 800, "failed_rate_pct": 100, "success_rate_pct": 0,
+		"successful_total": 0, "rows_read": 1, "rows_affected": 0,
+		"latency_all_ms": {
+			"count": 1, "min": 0.000001, "max": 0.000001,
+			"p50": 0.000001, "p90": 0.000001, "p95": 0.000001, "p99": 0.000001
+		},
+		"latency_success_ms": {
+			"count": 0, "min": null, "max": null,
+			"p50": null, "p90": null, "p95": null, "p99": null
+		}
+	}`, string(data))
+}
+
+func TestDriverEchoDoesNotExposeInputsInReportOrLogs(t *testing.T) {
+	const arg = "generated-value-marker"
+	cfg, _ := testWorkflow(&ScenarioConfig{
+		Threads: 1, Iterations: 2,
+		StatementConfig: &StatementConfig{Query: "SELECT private_sql_marker, ?", Args: "randUUID"},
+	})
+	plan := mustPlan(t, cfg)
+	plan.scenarios[0].statement.generators[0] = func() any { return arg }
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+	result, err := NewWorkflow(plan, &logger).Run(context.Background())
+	require.ErrorContains(t, err, "all 2 queries failed")
+	data, err := json.Marshal(newReportDocument(result, nil))
+	require.NoError(t, err)
+	for _, output := range []string{logs.String(), string(data)} {
+		require.Contains(t, output, "driver echoed")
+		require.NotContains(t, output, cfg.DbConfig.Dsn)
+		require.NotContains(t, output, "private_sql_marker")
+		require.NotContains(t, output, arg)
+	}
+	require.Equal(t, map[string]int64{"driver echoed [redacted] SQL [redacted] value '[redacted]'": 2},
+		result.Scenarios[0].TopErrorCounts)
 }

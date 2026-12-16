@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -19,27 +20,80 @@ import (
 )
 
 type SQLClient struct {
-	DB *sql.DB
+	DB  *sql.DB
+	dsn string
 }
 
 func NewSQLClient(ctx context.Context, dbCfg *DbConfig) (*SQLClient, error) {
 	db, err := sql.Open(dbCfg.Driver, dbCfg.Dsn)
 	if err != nil {
-		return nil, connectionError(err, dbCfg.Dsn)
+		return nil, driverError(err, dbCfg.Dsn, "", nil)
 	}
 	setConnPoolParams(dbCfg.ConnPoolCfg, db)
 	if err := db.PingContext(ctx); err != nil {
-		return nil, errors.Join(connectionError(err, dbCfg.Dsn), db.Close())
+		return nil, errors.Join(driverError(err, dbCfg.Dsn, "", nil), db.Close())
 	}
-	return &SQLClient{DB: db}, nil
+	return &SQLClient{DB: db, dsn: dbCfg.Dsn}, nil
 }
 
-// Some drivers include the input string when reporting a malformed DSN.
-func connectionError(err error, dsn string) error {
-	if dsn != "" && strings.Contains(err.Error(), dsn) {
-		return errors.New(strings.ReplaceAll(err.Error(), dsn, "[redacted]"))
+// Drivers may echo inputs in errors. Remove verbatim echoes before logging
+// or grouping errors and keep the cause available for errors.Is/As.
+type redactedDriverError struct {
+	message string
+	cause   error
+}
+
+func (e *redactedDriverError) Error() string { return e.message }
+func (e *redactedDriverError) Unwrap() error { return e.cause }
+
+func driverError(err error, dsn, query string, args []any) error {
+	if err == nil {
+		return nil
 	}
-	return err
+	original := err.Error()
+	msg := original
+	for _, input := range []string{query, dsn} {
+		if input != "" {
+			msg = strings.ReplaceAll(msg, input, "[redacted]")
+		}
+	}
+	for _, arg := range args {
+		msg = maskArgument(msg, fmt.Sprint(arg))
+	}
+	if msg == original {
+		return err
+	}
+	return &redactedDriverError{message: msg, cause: err}
+}
+
+// Match whole values so an argument like 1 does not corrupt error code 1062.
+func maskArgument(msg, value string) string {
+	if value == "" {
+		return msg
+	}
+	isWord := func(b byte) bool {
+		return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
+	}
+	var out strings.Builder
+	start := 0
+	for offset := 0; offset < len(msg); {
+		i := strings.Index(msg[offset:], value)
+		if i < 0 {
+			break
+		}
+		i += offset
+		offset = i + len(value)
+		if (i == 0 || !isWord(msg[i-1])) && (offset == len(msg) || !isWord(msg[offset])) {
+			out.WriteString(msg[start:i])
+			out.WriteString("[redacted]")
+			start = offset
+		}
+	}
+	if start == 0 {
+		return msg
+	}
+	out.WriteString(msg[start:])
+	return out.String()
 }
 
 func (sa *SQLClient) Close() error {
@@ -47,15 +101,16 @@ func (sa *SQLClient) Close() error {
 }
 
 type PreparedStatement struct {
-	stmt *sql.Stmt
+	stmt   *sql.Stmt
+	client *SQLClient
 }
 
 func (sa *SQLClient) Prepare(ctx context.Context, query string) (*PreparedStatement, error) {
 	stmt, err := sa.DB.PrepareContext(ctx, query)
 	if err != nil {
-		return nil, err
+		return nil, driverError(err, sa.dsn, query, nil)
 	}
-	return &PreparedStatement{stmt: stmt}, nil
+	return &PreparedStatement{stmt: stmt, client: sa}, nil
 }
 
 func (ps *PreparedStatement) Close() error {
@@ -83,6 +138,7 @@ func setConnPoolParams(cfg *ConnPoolCfg, db *sql.DB) {
 type QueryResult struct {
 	Args         []any
 	Query        string
+	RowsRead     int64
 	RowsAffected int64
 	ResponseTime time.Duration
 	Err          error
@@ -91,42 +147,50 @@ type QueryResult struct {
 func (sa *SQLClient) ExecContext(ctx context.Context, query string) *QueryResult {
 	start := time.Now()
 	result, err := sa.DB.ExecContext(ctx, query)
-	return execResult(start, query, nil, result, err)
+	return sa.execResult(start, query, nil, result, err)
 }
 
 func (sa *SQLClient) QueryContext(ctx context.Context, query string) *QueryResult {
 	start := time.Now()
 	rows, err := sa.DB.QueryContext(ctx, query)
-	return rowsResult(start, query, nil, rows, err)
+	return sa.rowsResult(start, query, nil, rows, err)
 }
 
 func (sa *PreparedStatement) StmtExecContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
 	result, err := sa.stmt.ExecContext(ctx, args...)
-	return execResult(start, query, args, result, err)
+	return sa.client.execResult(start, query, args, result, err)
 }
 
 func (sa *PreparedStatement) StmtQueryContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
 	rows, err := sa.stmt.QueryContext(ctx, args...)
-	return rowsResult(start, query, args, rows, err)
+	return sa.client.rowsResult(start, query, args, rows, err)
 }
 
-func execResult(start time.Time, query string, args []any, result sql.Result, err error) *QueryResult {
+func (sa *SQLClient) execResult(start time.Time, query string, args []any, result sql.Result, err error) *QueryResult {
 	var count int64
 	if err == nil {
 		count, err = result.RowsAffected()
 	}
-	return &QueryResult{Query: query, Args: args, RowsAffected: count, Err: err, ResponseTime: time.Since(start)}
+	return &QueryResult{
+		Query: query, Args: args, RowsAffected: count,
+		ResponseTime: time.Since(start),
+		Err:          driverError(err, sa.dsn, query, args),
+	}
 }
 
 // A driver may fetch rows lazily. Include reading, late errors and cleanup in the sample.
-func rowsResult(start time.Time, query string, args []any, rows *sql.Rows, err error) *QueryResult {
+func (sa *SQLClient) rowsResult(start time.Time, query string, args []any, rows *sql.Rows, err error) *QueryResult {
 	var count int64
 	if err == nil {
 		count, err = countRows(rows)
 	}
-	return &QueryResult{Query: query, Args: args, RowsAffected: count, Err: err, ResponseTime: time.Since(start)}
+	return &QueryResult{
+		Query: query, Args: args, RowsRead: count,
+		ResponseTime: time.Since(start),
+		Err:          driverError(err, sa.dsn, query, args),
+	}
 }
 
 func countRows(rows *sql.Rows) (int64, error) {

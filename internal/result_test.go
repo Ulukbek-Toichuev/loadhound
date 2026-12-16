@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -45,6 +46,10 @@ func TestRunResultWithoutOutputAndConfigReuse(t *testing.T) {
 	require.EqualValues(t, 3, one.QueriesTotal)
 	require.EqualValues(t, 1, one.ErrCount)
 	require.NotNil(t, one.Latency)
+	require.EqualValues(t, 3, one.Latency.Count)
+	require.EqualValues(t, 2, one.SuccessLatency.Count)
+	require.EqualValues(t, 2, one.RowsRead)
+	require.Zero(t, one.RowsAffected)
 	require.InDelta(t, 100.0/3, one.FailedRate, 1e-10)
 	require.NoError(t, GenerateReport(first, nil))
 
@@ -175,9 +180,15 @@ func TestResultFormattingKeepsZeroSampleAndPrecision(t *testing.T) {
 	r := newScenarioResult(&ScenarioConfig{StatementConfig: &StatementConfig{}}, m)
 	require.Equal(t, 3*time.Second, r.Elapsed)
 	require.InDelta(t, 1.0/3, r.QPS, 1e-12)
-	require.Equal(t, &LatencyStats{}, r.Latency)
+	require.Equal(t, &LatencyStats{Count: 1}, r.Latency)
+	require.Equal(t, r.Latency, r.SuccessLatency)
 	report := formatReport(r)
 	require.Equal(t, "0.33", report.QPS)
+	require.Equal(t, 1.0/3, report.Metrics.QPS)
+	require.Equal(t, "0s", report.P99.String())
+	require.Equal(t, 0.0, *report.Metrics.LatencyAllMS.P99)
+	require.Equal(t, 0.0, *report.Metrics.LatencySuccessMS.P99)
+	require.Equal(t, 0.0, *report.Metrics.FailedRatePct)
 	data, err := json.Marshal(report)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"p95_resp_time":"0s"`)
@@ -208,4 +219,74 @@ func TestWorkflowSetupFailuresHaveNoResult(t *testing.T) {
 			require.EqualValues(t, 1, d.closes.Load())
 		})
 	}
+}
+
+func TestWorkflowMeasuresOnlyPoolWaitsDuringExecution(t *testing.T) {
+	cfg, _ := testWorkflow(&ScenarioConfig{
+		Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT 1"},
+	})
+	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
+	logger := zerolog.Nop()
+	plan := mustPlan(t, cfg)
+	workflow := NewWorkflow(plan, &logger)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := NewSQLClient(ctx, cfg.DbConfig)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	prepare := func() []preparedScenario {
+		scenarios, err := initScenarios(ctx, &logger, plan.scenarios, client)
+		require.NoError(t, err)
+		return scenarios
+	}
+	scenarios := prepare()
+	// Hold the only connection until database/sql has enqueued the query.
+	conn, err := client.DB.Conn(ctx)
+	require.NoError(t, err)
+	done := make(chan struct{})
+	var first *RunResult
+	var runErr error
+	go func() {
+		defer close(done)
+		first, runErr = workflow.runScenarios(ctx, client, scenarios)
+	}()
+	require.Eventually(t, func() bool { return client.DB.Stats().WaitCount == 1 }, 3*time.Second, time.Millisecond)
+	require.NoError(t, conn.Close())
+	<-done
+	require.NoError(t, runErr)
+	require.NoError(t, closeScenarios(scenarios))
+	require.EqualValues(t, 1, first.Pool.WaitCount)
+	// On coarse clocks a real wait can measure zero. Compare against the
+	// pool's recorded duration instead of assuming a minimum timer resolution.
+	require.Equal(t, client.DB.Stats().WaitDuration, first.Pool.WaitDuration)
+	require.GreaterOrEqual(t, first.Scenarios[0].Latency.Min, first.Pool.WaitDuration)
+	doc := newReportDocument(first, nil)
+	require.EqualValues(t, 1, doc.Pool.WaitCount)
+	require.Equal(t, float64(first.Pool.WaitDuration)/1e6, doc.Pool.WaitDurationMS)
+
+	// The same pool still has a nonzero lifetime counter. This run did not wait.
+	scenarios = prepare()
+	second, err := workflow.runScenarios(ctx, client, scenarios)
+	require.NoError(t, err)
+	require.NoError(t, closeScenarios(scenarios))
+	require.EqualValues(t, 1, client.DB.Stats().WaitCount)
+	require.Equal(t, PoolStats{}, second.Pool)
+}
+
+func TestPoolWaitDurationPreservesFractionalMilliseconds(t *testing.T) {
+	run := &RunResult{Pool: PoolStats{WaitCount: 2, WaitDuration: 1234567 * time.Nanosecond}}
+	data, err := json.Marshal(newReportDocument(run, nil).Pool)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"wait_count":2, "wait_duration_ms":1.234567}`, string(data))
+}
+
+func TestLatencyQuantilesStayWithinMeasuredRange(t *testing.T) {
+	m, err := NewMetric()
+	require.NoError(t, err)
+	const longest = time.Duration(math.MaxInt64)
+	require.NoError(t, m.SubmitQueryResult(&QueryResult{ResponseTime: longest}))
+	require.Equal(t, &LatencyStats{
+		Count: 1, Min: longest, Max: longest, P50: longest, P90: longest, P95: longest, P99: longest,
+	}, m.all.stats())
 }
