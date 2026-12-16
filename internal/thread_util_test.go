@@ -19,12 +19,9 @@ import (
 )
 
 func TestInitThreads(t *testing.T) {
-	cfg := &StatementConfig{
-		Name:        "test config",
-		PathToQuery: "path/to/query.sql",
-		Query:       "SELECT * FROM users;",
-	}
-	mockExecutor, err := NewStatementExecutor(context.Background(), time.Second, cfg, nil)
+	stmt, err := compileStatement(&StatementConfig{Query: "SELECT * FROM users;"}, ".")
+	require.NoError(t, err)
+	mockExecutor, err := stmt.bind(context.Background(), nil, time.Second)
 	require.NoError(t, err)
 	tests := []struct {
 		name    string

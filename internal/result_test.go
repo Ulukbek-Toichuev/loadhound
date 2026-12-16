@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -23,13 +24,17 @@ import (
 func TestRunResultWithoutOutputAndConfigReuse(t *testing.T) {
 	sc := &ScenarioConfig{
 		Name: "read", Threads: 1, Iterations: 3,
-		StatementConfig: &StatementConfig{Name: "lookup", Query: "SELECT partial", PathToQuery: "lookup.sql", Args: "randBool"},
+		StatementConfig: &StatementConfig{Name: "lookup", PathToQuery: "lookup.sql", Args: "randBool"},
 	}
 	cfg, d := testWorkflow(sc)
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
 	cfg.OutputConfig = nil
 	logger := zerolog.Nop()
-	workflow := NewWorkflow(cfg, &logger)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "lookup.sql"), []byte("SELECT partial"), 0600))
+	plan, err := buildExecutionPlan(cfg, dir)
+	require.NoError(t, err)
+	workflow := NewWorkflow(plan, &logger)
 
 	// This driver fails just the first attempt across both runs.
 	first, err := workflow.Run(context.Background())
@@ -55,7 +60,7 @@ func TestRunResultWithoutOutputAndConfigReuse(t *testing.T) {
 	require.Equal(t, d.opens.Load(), d.closes.Load())
 
 	// Reusing or editing the input must not change a previously captured result.
-	require.Equal(t, "SELECT partial", sc.StatementConfig.Query)
+	require.Empty(t, sc.StatementConfig.Query)
 	require.Equal(t, "read", sc.Name)
 	require.Nil(t, cfg.OutputConfig)
 	sc.Name = "renamed"
@@ -81,7 +86,7 @@ func TestConcurrentWorkflowResultsAreIndependent(t *testing.T) {
 		&ScenarioConfig{Name: "same", Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT ?", Args: "randBool"}},
 	)
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
-	workflow := NewWorkflow(cfg, &logger)
+	workflow := NewWorkflow(mustPlan(t, cfg), &logger)
 	var runs [4]*RunResult
 	var runErrors [4]error
 	var wg sync.WaitGroup
@@ -124,7 +129,7 @@ func TestWorkflowDoesNotWriteReports(t *testing.T) {
 	)
 	cfg.OutputConfig.ReportConfig.ToFile = true
 	logger := zerolog.Nop()
-	result, err := NewWorkflow(cfg, &logger).Run(context.Background())
+	result, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 	require.ErrorContains(t, err, "all 1 queries failed")
 	require.NotNil(t, result)
 	require.Len(t, result.Scenarios, 2)
@@ -151,7 +156,7 @@ func TestWorkflowCloseErrorPreservesResult(t *testing.T) {
 	cfg, d := testWorkflow(&ScenarioConfig{Threads: 1, Iterations: 2, StatementConfig: &StatementConfig{Query: "SELECT fail"}})
 	d.closeErr = errors.New("connection close failed")
 	logger := zerolog.Nop()
-	result, err := NewWorkflow(cfg, &logger).Run(context.Background())
+	result, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 	require.ErrorIs(t, err, d.closeErr)
 	require.ErrorContains(t, err, "all 2 queries failed")
 	require.NotNil(t, result)
@@ -189,7 +194,7 @@ func TestWorkflowSetupFailuresHaveNoResult(t *testing.T) {
 			if phase == "ping" {
 				d.pingErr = errors.New("offline")
 			}
-			result, err := NewWorkflow(cfg, &logger).Run(context.Background())
+			result, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 			if phase == "ping" {
 				require.ErrorIs(t, err, d.pingErr)
 				require.Zero(t, d.prepares.Load())

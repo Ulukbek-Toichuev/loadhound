@@ -16,17 +16,36 @@ import (
 
 const fixtureDir = "internal/testdata/v0.2.1"
 
-// Run the real main, including os.Exit, with a database/sql driver local to the child.
+// Invoke the real main with its own working directory and driver registry.
+func cliProcess(t *testing.T, dir string, wantCode int, args ...string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCLIExitCodes$", "--") // #nosec G204 -- own test executable, test arguments only.
+	cmd.Args = append(cmd.Args, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "LOADHOUND_CLI_HELPER=1")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err())
+	if wantCode == 0 {
+		require.NoError(t, err, "%s", output)
+	} else {
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit, "%s", output)
+		require.Equal(t, wantCode, exit.ExitCode(), "%s", output)
+	}
+	return string(output)
+}
+
 func TestCLIExitCodes(t *testing.T) {
 	if os.Getenv("LOADHOUND_CLI_HELPER") == "1" {
 		sql.Register("cli-test", cliDriver{})
-		os.Args = []string{"loadhound", "-run", "test.toml"}
+		os.Args = append([]string{"loadhound"}, os.Args[3:]...)
 		main()
 		return
 	}
-
-	exe, err := os.Executable()
-	require.NoError(t, err)
 	fixture, err := os.ReadFile(filepath.Join(fixtureDir, "report.toml"))
 	require.NoError(t, err)
 	const config = `[db]
@@ -52,20 +71,9 @@ query="DELETE FROM %s"
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "test.toml"), []byte(tc.toml), 0600))
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCLIExitCodes$") // #nosec G204 -- the current test executable, with fixed arguments.
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), "LOADHOUND_CLI_HELPER=1")
-			output, err := cmd.CombinedOutput()
-			require.NoError(t, ctx.Err())
-			if tc.code == 0 {
-				require.NoError(t, err, "%s", output)
-			} else {
-				var exit *exec.ExitError
-				require.ErrorAs(t, err, &exit, "%s", output)
-				require.Equal(t, tc.code, exit.ExitCode(), "%s", output)
-				require.Contains(t, string(output), tc.message)
+			output := cliProcess(t, dir, tc.code, "-run", "test.toml")
+			if tc.message != "" {
+				require.Contains(t, output, tc.message)
 			}
 			files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
 			require.NoError(t, err)
@@ -74,11 +82,11 @@ query="DELETE FROM %s"
 				return
 			}
 			for _, status := range []string{"completed_with_errors", "completed", "empty"} {
-				require.Contains(t, string(output), "status: "+status)
+				require.Contains(t, output, "status: "+status)
 			}
-			require.Contains(t, string(output), "N/A")
-			require.NotContains(t, string(output), "private-test-marker")
-			require.NotContains(t, string(output), "DELETE FROM")
+			require.Contains(t, output, "N/A")
+			require.NotContains(t, output, "private-test-marker")
+			require.NotContains(t, output, "DELETE FROM")
 			require.Len(t, files, 1)
 			checkLegacyReport(t, files[0])
 		})

@@ -61,7 +61,7 @@ func TestDurationStopsDuringRamp(t *testing.T) {
 	logger := zerolog.Nop()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	run, err := NewWorkflow(cfg, &logger).Run(ctx)
+	run, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(ctx)
 	require.ErrorContains(t, err, "no queries executed")
 	require.NoError(t, ctx.Err())
 	require.Zero(t, d.attempts.Load())

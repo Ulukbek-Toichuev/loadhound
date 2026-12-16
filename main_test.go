@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,7 +25,9 @@ import (
 type cliDriver struct{}
 type cliConn struct{ failedOnce bool }
 
-func (cliDriver) Open(string) (driver.Conn, error)  { return &cliConn{}, nil }
+var cliOpens atomic.Int64
+
+func (cliDriver) Open(string) (driver.Conn, error)  { cliOpens.Add(1); return &cliConn{}, nil }
 func (cliConn) Close() error                        { return nil }
 func (cliConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected transaction") }
 func (cliConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }

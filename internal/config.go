@@ -89,6 +89,22 @@ type OutputConfig struct {
 	LogConfig    *LogConfig    `toml:"log" json:"log"`
 }
 
+func (o *OutputConfig) clone() *OutputConfig {
+	if o == nil {
+		return nil
+	}
+	var out OutputConfig
+	if o.ReportConfig != nil {
+		report := *o.ReportConfig
+		out.ReportConfig = &report
+	}
+	if o.LogConfig != nil {
+		log := *o.LogConfig
+		out.LogConfig = &log
+	}
+	return &out
+}
+
 // ReportConfig defines whether the test report should be printed to console, written to file, or both.
 type ReportConfig struct {
 	ToFile    bool `toml:"to_file" json:"to_file"`
@@ -102,46 +118,9 @@ type LogConfig struct {
 	ToConsole bool   `toml:"to_console" json:"to_console"` // Print logs to console
 }
 
-func GetConfig(path string) (*RunConfig, error) {
-	var cfg RunConfig
-	if err := readConfigFile(path, &cfg); err != nil {
-		return nil, err
-	}
-	if err := validateConfig(&cfg); err != nil {
-		return nil, err
-	}
-
-	for i, sc := range cfg.WorkflowConfig.Scenarios {
-		stmt := sc.StatementConfig
-		if stmt.PathToQuery != "" {
-			filename := stmt.PathToQuery
-			if !filepath.IsAbs(filename) {
-				filename = filepath.Join(filepath.Dir(path), filename)
-			}
-			data, err := os.ReadFile(filepath.Clean(filename))
-			if err != nil {
-				return nil, fmt.Errorf("scenario %d (%s): %w", i+1, sc.Name, err)
-			}
-			stmt.Query = string(data)
-		}
-		if strings.TrimSpace(stmt.Query) == "" {
-			return nil, fmt.Errorf("scenario %d (%s): query is empty", i+1, sc.Name)
-		}
-		if DetectQueryType(stmt.Query) == "unknown" {
-			return nil, fmt.Errorf("scenario %d (%s): unknown query type", i+1, sc.Name)
-		}
-		if stmt.Args != "" {
-			if _, err := GetGenerators(stmt.Args); err != nil {
-				return nil, fmt.Errorf("scenario %d (%s): %w", i+1, sc.Name, err)
-			}
-		}
-	}
-	return &cfg, nil
-}
-
 func readConfigFile(path string, out *RunConfig) error {
 	if strings.TrimSpace(path) == "" {
-		return errors.New("missing configuration file: use -run <file.toml>")
+		return errors.New("missing configuration file: use -run <file.toml> or -validate <file.toml>")
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
@@ -171,7 +150,7 @@ func readConfigFile(path string, out *RunConfig) error {
 	return nil
 }
 
-// Validate config
+// Validate input structure before resolving files or compiling statements.
 func validateConfig(cfg *RunConfig) error {
 	if cfg == nil {
 		return errors.New("configuration is nil")
@@ -190,8 +169,15 @@ func validateConfig(cfg *RunConfig) error {
 	}
 
 	if pool := cfg.DbConfig.ConnPoolCfg; pool != nil {
-		if pool.MaxOpenConnections < 0 || pool.MaxIdleConnections < 0 || pool.ConnMaxIdleTime < 0 || pool.ConnMaxLifeTime < 0 {
-			return errors.New("connection pool limits and durations cannot be negative")
+		switch {
+		case pool.MaxOpenConnections < 0:
+			return errors.New("db.conn_pool.max_open_connections cannot be negative")
+		case pool.MaxIdleConnections < 0:
+			return errors.New("db.conn_pool.max_idle_connections cannot be negative")
+		case pool.ConnMaxIdleTime < 0:
+			return errors.New("db.conn_pool.conn_max_idle_time cannot be negative")
+		case pool.ConnMaxLifeTime < 0:
+			return errors.New("db.conn_pool.conn_max_life_time cannot be negative")
 		}
 	}
 	// Validate workflow
@@ -215,12 +201,16 @@ func validateConfig(cfg *RunConfig) error {
 	return nil
 }
 
-func validateExecution(sc *ScenarioConfig) error {
-	if sc == nil {
-		return errors.New("scenario is nil")
-	}
-	if sc.Duration < 0 || sc.Iterations < 0 || sc.Pacing < 0 || sc.RampUp < 0 {
-		return errors.New("duration, iterations, pacing and ramp_up cannot be negative")
+func validateScenario(sc *ScenarioConfig) error {
+	switch {
+	case sc.Duration < 0:
+		return errors.New("duration cannot be negative")
+	case sc.Iterations < 0:
+		return errors.New("iterations cannot be negative")
+	case sc.Pacing < 0:
+		return errors.New("pacing cannot be negative")
+	case sc.RampUp < 0:
+		return errors.New("ramp_up cannot be negative")
 	}
 	dur := sc.Duration
 	iter := sc.Iterations
@@ -243,13 +233,6 @@ func validateExecution(sc *ScenarioConfig) error {
 		return errors.New("statement is nil")
 	}
 
-	return nil
-}
-
-func validateScenario(sc *ScenarioConfig) error {
-	if err := validateExecution(sc); err != nil {
-		return err
-	}
 	stmt := sc.StatementConfig
 	if stmt.Query != "" && stmt.PathToQuery != "" {
 		return errors.New("query and path_to_query are mutually exclusive")

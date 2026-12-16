@@ -40,9 +40,11 @@ func TestDatabaseIntegration(t *testing.T) {
 				"INSERT INTO loadhound_test_rows (n) VALUES (" + tc.param + ")",
 				"SELECT n FROM loadhound_test_rows WHERE n=" + tc.param,
 			} {
-				fn, stmt, err := NewExecFunc(ctx, client, query, "randIntRange 1 2")
+				plan, err := compileStatement(&StatementConfig{Query: query, Args: "randIntRange 1 2"}, ".")
 				require.NoError(t, err)
-				result := fn(ctx)
+				stmt, err := plan.bind(ctx, client, 0)
+				require.NoError(t, err)
+				result := stmt.Fn(ctx)
 				require.NoError(t, stmt.Close())
 				require.NoError(t, result.Err)
 				require.EqualValues(t, 1, result.RowsAffected)
@@ -62,7 +64,7 @@ func TestDatabaseIntegration(t *testing.T) {
 			b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1 WHERE 1=" + tc.param, Args: "randIntRange 1 2"}}
 			run := &RunConfig{DbConfig: cfg, WorkflowConfig: &WorkflowConfig{Scenarios: []*ScenarioConfig{a, b}}, OutputConfig: &OutputConfig{ReportConfig: &ReportConfig{}}}
 			logger := zerolog.Nop()
-			result, err := NewWorkflow(run, &logger).Run(ctx)
+			result, err := NewWorkflow(mustPlan(t, run), &logger).Run(ctx)
 			require.NoError(t, err)
 			require.Len(t, result.Scenarios, 2)
 			for _, sc := range result.Scenarios {

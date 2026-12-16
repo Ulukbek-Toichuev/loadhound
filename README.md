@@ -32,7 +32,10 @@ query = "SELECT 1"
 to_console = true
 ```
 
+Check the configuration offline, then run it against your test database.
+
 ```bash
+go run . -validate smoke.toml
 go run . -run smoke.toml
 ```
 
@@ -208,8 +211,35 @@ level="info"
 
 | Flag | Description |
 | -----|------------ |
-| `-run` | Path to your `.toml` scenario file |
+| `-validate <file.toml>` | Check the configuration offline and print the execution plan |
+| `-run <file.toml>` | Validate the configuration and run the test |
 | `-version` | Print LoadHound version |
+
+### Offline validation
+
+Build from source to try the new `-validate` flag during v0.3.0 development.
+Run `loadhound -validate smoke.toml` to inspect the Quick Start example.
+
+```text
+Configuration valid (offline)
+Driver: postgres
+Scenarios: 1
+  1. "smoke"  threads=2  iterations=5 per thread  planned_attempts=10  pacing=100ms  ramp_up=0s  operation=query  prepared=false
+```
+
+`planned_attempts` is the number of threads multiplied by the iterations per
+thread. A duration-based scenario shows its time limit instead. The plan lists
+each scenario in file order and omits the DSN, SQL and generator arguments.
+
+Both commands use the same local checks for TOML keys, required fields, driver
+name, pool settings, scheduling, log level, SQL source, statement type and
+generator arguments. Relative SQL paths resolve from the TOML directory.
+`-validate` returns 0 on success and 1 on error. It never connects to the
+database or creates report or log files, even when file output is enabled.
+
+Use `-validate` and `-run` separately. Each invocation reads the current files.
+Only a real run can confirm connectivity, credentials, server-side SQL syntax,
+placeholder binding, permissions and database objects.
 
 ### Built-in parameter functions
 

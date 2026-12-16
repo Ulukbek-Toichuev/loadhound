@@ -37,13 +37,14 @@ func TestReportAndLogFiles(t *testing.T) {
 	cfg.OutputConfig.LogConfig = &LogConfig{ToFile: true}
 	cfg.OutputConfig.ReportConfig.ToFile = true
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{ConnMaxLifeTime: time.Minute}
+	plan := mustPlan(t, cfg)
 	oldLevel := zerolog.GlobalLevel()
 	for i := 0; i < 2; i++ {
-		logger, err := GetLogger(cfg.OutputConfig)
+		logger, err := plan.NewLogger()
 		require.NoError(t, err)
 		require.Equal(t, zerolog.InfoLevel, logger.GetLevel())
 		logger.Debug().Msg("hidden debug")
-		result, err := NewWorkflow(cfg, &logger.Logger).Run(context.Background())
+		result, err := NewWorkflow(plan, &logger.Logger).Run(context.Background())
 		require.NoError(t, err)
 		err = GenerateReport(result, cfg.OutputConfig)
 		require.NoError(t, logger.Close())
@@ -93,14 +94,18 @@ func TestReportAndLogFiles(t *testing.T) {
 
 func TestLogLevelsAreLocal(t *testing.T) {
 	before := zerolog.GlobalLevel()
-	logger, err := GetLogger(&OutputConfig{LogConfig: &LogConfig{Level: "debug", ToConsole: true}})
+	cfg, _ := testWorkflow(&ScenarioConfig{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT 1"}})
+	cfg.OutputConfig = &OutputConfig{LogConfig: &LogConfig{Level: "debug", ToConsole: true}}
+	logger, err := mustPlan(t, cfg).NewLogger()
 	require.NoError(t, err)
 	require.NoError(t, logger.Close())
 	require.Equal(t, zerolog.DebugLevel, logger.GetLevel())
 	require.Equal(t, before, zerolog.GlobalLevel())
-	_, err = GetLogger(&OutputConfig{LogConfig: &LogConfig{Level: "bogus", ToConsole: true}})
+	cfg.OutputConfig.LogConfig.Level = "bogus"
+	_, err = buildExecutionPlan(cfg, ".")
 	require.Error(t, err)
-	off, err := GetLogger(nil)
+	cfg.OutputConfig = nil
+	off, err := mustPlan(t, cfg).NewLogger()
 	require.NoError(t, err)
 	require.Equal(t, zerolog.Disabled, off.GetLevel())
 	require.NoError(t, off.Close())

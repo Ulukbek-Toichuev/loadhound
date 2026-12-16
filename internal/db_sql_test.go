@@ -137,12 +137,12 @@ func TestQueryTimingAndDispatch(t *testing.T) {
 			{"INSERT INTO widgets VALUES (1) RETURNING id", 1, "", false},
 		} {
 			t.Run(args+"/"+tc.query, func(t *testing.T) {
-				fn, stmt, err := NewExecFunc(ctx, db, tc.query, args)
+				stmt, err := compileStatement(&StatementConfig{Query: tc.query, Args: args}, ".")
 				require.NoError(t, err)
-				result := fn(ctx)
-				if stmt != nil {
-					require.NoError(t, stmt.Close())
-				}
+				executor, err := stmt.bind(ctx, db, 0)
+				require.NoError(t, err)
+				result := executor.Fn(ctx)
+				require.NoError(t, executor.Close())
 				require.Equal(t, tc.count, result.RowsAffected)
 				if tc.failure != "" {
 					require.ErrorContains(t, result.Err, tc.failure)
@@ -210,10 +210,11 @@ func TestSQLCleanup(t *testing.T) {
 		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT ?", Args: "randBool"}},
 		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT bad_prepare", Args: "randBool"}},
 	}
-	_, err = initScenarios(ctx, &logger, scenarios, client)
+	plan := mustPlan(t, &RunConfig{DbConfig: cfg, WorkflowConfig: &WorkflowConfig{Scenarios: scenarios}})
+	_, err = initScenarios(ctx, &logger, plan.scenarios, client)
 	require.ErrorContains(t, err, "prepare failed")
 	require.EqualValues(t, 1, d.releases.Load())
-	_, _, err = NewExecFunc(ctx, client, "unknown", "randBool")
+	_, err = compileStatement(&StatementConfig{Query: "unknown", Args: "randBool"}, ".")
 	require.ErrorContains(t, err, "unknown query type")
 	require.EqualValues(t, 1, d.prepares.Load())
 }
@@ -229,9 +230,10 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	logger := zerolog.Nop()
 	done := make(chan error, 1)
 	var result *RunResult
+	workflow := NewWorkflow(mustPlan(t, cfg), &logger)
 	go func() {
 		var err error
-		result, err = NewWorkflow(cfg, &logger).Run(ctx)
+		result, err = workflow.Run(ctx)
 		done <- err
 	}()
 	select {
@@ -276,7 +278,7 @@ func TestWorkflowOutcome(t *testing.T) {
 			cfg, d := testWorkflow(sc)
 			var logs bytes.Buffer
 			logger := zerolog.New(&logs).Level(zerolog.TraceLevel)
-			result, err := NewWorkflow(cfg, &logger).Run(context.Background())
+			result, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 			if tc.wantErr {
 				require.ErrorContains(t, err, "all 3 queries failed")
 			} else {
@@ -308,7 +310,7 @@ func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
 	b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "UPDATE t SET x=?", Args: "randBool"}}
 	cfg, d := testWorkflow(a, b)
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
-	result, err := NewWorkflow(cfg, &logger).Run(context.Background())
+	result, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 	require.ErrorContains(t, err, "all 2 queries failed")
 	require.NotNil(t, result)
 	require.Len(t, result.Scenarios, 2)
@@ -319,7 +321,7 @@ func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
 	require.Equal(t, d.prepares.Load(), d.releases.Load())
 	require.Equal(t, d.opens.Load(), d.closes.Load())
 	cfg.OutputConfig = nil
-	silent, err := NewWorkflow(cfg, &logger).Run(context.Background())
+	silent, err := NewWorkflow(mustPlan(t, cfg), &logger).Run(context.Background())
 	require.Error(t, err)
 	require.NotNil(t, silent)
 	require.Len(t, silent.Scenarios, 2)
