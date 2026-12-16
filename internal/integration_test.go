@@ -9,6 +9,7 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -20,9 +21,9 @@ import (
 // The CI job supplies disposable databases. Keep the data on a single
 // connection so the temporary table disappears when the test closes it.
 func TestDatabaseIntegration(t *testing.T) {
-	for _, tc := range []struct{ driver, variable, param, slow string }{
-		{"postgres", "LOADHOUND_TEST_POSTGRES_DSN", "$1", "SELECT pg_sleep(5)"},
-		{"mysql", "LOADHOUND_TEST_MYSQL_DSN", "?", "SELECT SLEEP(5)"},
+	for _, tc := range []struct{ driver, variable, param, sleep string }{
+		{"postgres", "LOADHOUND_TEST_POSTGRES_DSN", "$1", "pg_sleep"},
+		{"mysql", "LOADHOUND_TEST_MYSQL_DSN", "?", "SLEEP"},
 	} {
 		t.Run(tc.driver, func(t *testing.T) {
 			dsn := os.Getenv(tc.variable)
@@ -45,7 +46,7 @@ func TestDatabaseIntegration(t *testing.T) {
 			} {
 				plan, err := compileStatement(&StatementConfig{Query: op.query, Args: "randIntRange 1 2"}, ".")
 				require.NoError(t, err)
-				stmt, err := plan.bind(ctx, client, 0)
+				stmt, err := plan.bind(ctx, client, 0, 0)
 				require.NoError(t, err)
 				result := stmt.Fn(ctx)
 				require.NoError(t, stmt.Close())
@@ -62,8 +63,19 @@ func TestDatabaseIntegration(t *testing.T) {
 			require.Zero(t, rows.RowsAffected)
 			timeout, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 			defer stop()
-			require.Error(t, client.QueryContext(timeout, tc.slow).Err)
+			require.Error(t, client.QueryContext(timeout, "SELECT "+tc.sleep+"(5)").Err)
 			require.ErrorIs(t, timeout.Err(), context.DeadlineExceeded)
+
+			for _, mode := range []string{"direct", "prepared"} {
+				t.Run(mode, func(t *testing.T) {
+					value, args := "5", ""
+					if mode == "prepared" {
+						value, args = tc.param, "randIntRange 5 6"
+					}
+					query := fmt.Sprintf("SELECT %s(%s)", tc.sleep, value)
+					checkTimeoutRecovery(t, ctx, client, tc.driver, query, args)
+				})
+			}
 
 			a := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
 			b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1 WHERE 1=" + tc.param, Args: "randIntRange 1 2"}}
@@ -82,4 +94,41 @@ func TestDatabaseIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The pool belongs to the integration test. Keep its real DSN out of the
+// fixture and let the driver replace the physical connection on cancellation.
+func checkTimeoutRecovery(t *testing.T, ctx context.Context, client *SQLClient, driver, query, args string) {
+	t.Helper()
+	plan, err := loadTOML(t, fmt.Sprintf(`[db]
+driver = %q
+dsn = "provided-by-test"
+[[workflow.scenarios]]
+name = "slow"
+threads = 1
+iterations = 1
+query_timeout = "200ms"
+[workflow.scenarios.statement]
+query = %q
+args = %q
+`, driver, query, args))
+	require.NoError(t, err)
+	logger := zerolog.Nop()
+	scenarios, err := initScenarios(ctx, &logger, plan.scenarios, client)
+	require.NoError(t, err)
+	result, runErr := NewWorkflow(plan, &logger).runScenarios(ctx, client, scenarios)
+	require.NoError(t, closeScenarios(scenarios))
+	require.ErrorContains(t, runErr, "all 1 queries failed")
+	require.NoError(t, ctx.Err())
+	r := result.Scenarios[0]
+	require.EqualValues(t, 1, r.QueriesTotal)
+	require.EqualValues(t, 1, r.ErrCount)
+	require.EqualValues(t, 1, r.TimeoutsTotal)
+	require.Equal(t, "iterations", r.StopReason)
+	require.Nil(t, r.SuccessLatency)
+
+	next := client.QueryContext(ctx, "SELECT 1")
+	require.NoError(t, next.Err)
+	require.False(t, next.TimedOut)
+	require.EqualValues(t, 1, next.RowsRead)
 }

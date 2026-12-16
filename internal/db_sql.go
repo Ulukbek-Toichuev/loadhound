@@ -135,62 +135,73 @@ func setConnPoolParams(cfg *ConnPoolCfg, db *sql.DB) {
 	}
 }
 
+var errQueryTimeout = errors.New("query_timeout exceeded")
+
 type QueryResult struct {
 	Args         []any
 	Query        string
 	RowsRead     int64
 	RowsAffected int64
 	ResponseTime time.Duration
+	TimedOut     bool
 	Err          error
 }
 
-func (sa *SQLClient) ExecContext(ctx context.Context, query string) *QueryResult {
+func (sa *SQLClient) ExecContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
-	result, err := sa.DB.ExecContext(ctx, query)
-	return sa.execResult(start, query, nil, result, err)
+	result, err := sa.DB.ExecContext(ctx, query, args...)
+	return sa.execResult(ctx, start, query, args, result, err)
 }
 
-func (sa *SQLClient) QueryContext(ctx context.Context, query string) *QueryResult {
+func (sa *SQLClient) QueryContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
-	rows, err := sa.DB.QueryContext(ctx, query)
-	return sa.rowsResult(start, query, nil, rows, err)
+	rows, err := sa.DB.QueryContext(ctx, query, args...)
+	return sa.rowsResult(ctx, start, query, args, rows, err)
 }
 
 func (sa *PreparedStatement) StmtExecContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
 	result, err := sa.stmt.ExecContext(ctx, args...)
-	return sa.client.execResult(start, query, args, result, err)
+	return sa.client.execResult(ctx, start, query, args, result, err)
 }
 
 func (sa *PreparedStatement) StmtQueryContext(ctx context.Context, query string, args ...any) *QueryResult {
 	start := time.Now()
 	rows, err := sa.stmt.QueryContext(ctx, args...)
-	return sa.client.rowsResult(start, query, args, rows, err)
+	return sa.client.rowsResult(ctx, start, query, args, rows, err)
 }
 
-func (sa *SQLClient) execResult(start time.Time, query string, args []any, result sql.Result, err error) *QueryResult {
+// Capture the cause before formatting driver errors and before the attempt
+// releases its context. A parent deadline or a driver's own timeout is not
+// a query_timeout. A successful result stays successful even if the timer fired.
+func (sa *SQLClient) queryResult(ctx context.Context, start time.Time, query string, args []any, err error) *QueryResult {
+	return &QueryResult{
+		Query: query, Args: args,
+		ResponseTime: time.Since(start),
+		TimedOut:     err != nil && context.Cause(ctx) == errQueryTimeout,
+		Err:          driverError(err, sa.dsn, query, args),
+	}
+}
+
+func (sa *SQLClient) execResult(ctx context.Context, start time.Time, query string, args []any, result sql.Result, err error) *QueryResult {
 	var count int64
 	if err == nil {
 		count, err = result.RowsAffected()
 	}
-	return &QueryResult{
-		Query: query, Args: args, RowsAffected: count,
-		ResponseTime: time.Since(start),
-		Err:          driverError(err, sa.dsn, query, args),
-	}
+	q := sa.queryResult(ctx, start, query, args, err)
+	q.RowsAffected = count
+	return q
 }
 
 // A driver may fetch rows lazily. Include reading, late errors and cleanup in the sample.
-func (sa *SQLClient) rowsResult(start time.Time, query string, args []any, rows *sql.Rows, err error) *QueryResult {
+func (sa *SQLClient) rowsResult(ctx context.Context, start time.Time, query string, args []any, rows *sql.Rows, err error) *QueryResult {
 	var count int64
 	if err == nil {
 		count, err = countRows(rows)
 	}
-	return &QueryResult{
-		Query: query, Args: args, RowsRead: count,
-		ResponseTime: time.Since(start),
-		Err:          driverError(err, sa.dsn, query, args),
-	}
+	q := sa.queryResult(ctx, start, query, args, err)
+	q.RowsRead = count
+	return q
 }
 
 func countRows(rows *sql.Rows) (int64, error) {

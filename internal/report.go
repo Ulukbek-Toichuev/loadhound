@@ -49,6 +49,7 @@ type reportMetrics struct {
 	SuccessRatePct   *float64  `json:"success_rate_pct"`
 	FailedRatePct    *float64  `json:"failed_rate_pct"`
 	SuccessfulTotal  int64     `json:"successful_total"`
+	TimeoutsTotal    int64     `json:"timeouts_total"`
 	RowsRead         int64     `json:"rows_read"`
 	RowsAffected     int64     `json:"rows_affected"`
 	LatencyAllMS     latencyMS `json:"latency_all_ms"`
@@ -120,13 +121,14 @@ type reportDocument struct {
 }
 
 type scenarioReport struct {
-	Duration   string `json:"duration"`
-	Pacing     string `json:"pacing"`
-	RampUp     string `json:"ramp_up"`
-	Name       string `json:"name"`
-	Iterations int    `json:"iterations"`
-	Threads    int    `json:"threads"`
-	Statement  struct {
+	QueryTimeout string `json:"query_timeout,omitempty"`
+	Duration     string `json:"duration"`
+	Pacing       string `json:"pacing"`
+	RampUp       string `json:"ramp_up"`
+	Name         string `json:"name"`
+	Iterations   int    `json:"iterations"`
+	Threads      int    `json:"threads"`
+	Statement    struct {
 		Name        string `json:"name"`
 		PathToQuery string `json:"path_to_query"`
 		Args        string `json:"args"`
@@ -177,6 +179,9 @@ func newReportDocument(result *RunResult, output *OutputConfig) reportDocument {
 		row.Threads = sc.settings.threads
 		row.Pacing = sc.settings.pacing.String()
 		row.RampUp = sc.settings.rampUp.String()
+		if sc.settings.queryTimeout > 0 {
+			row.QueryTimeout = sc.settings.queryTimeout.String()
+		}
 		row.Statement.Name = sc.settings.statementName
 		row.Statement.PathToQuery = sc.settings.pathToQuery
 		row.Statement.Args = sc.settings.args
@@ -204,6 +209,7 @@ func formatReport(sc ScenarioResult) Report {
 			DurationMS:       milliseconds(sc.Elapsed),
 			QPS:              sc.QPS,
 			SuccessfulTotal:  sc.SuccessfulTotal,
+			TimeoutsTotal:    sc.TimeoutsTotal,
 			RowsRead:         sc.RowsRead,
 			RowsAffected:     sc.RowsAffected,
 			LatencyAllMS:     numericLatency(sc.Latency),
@@ -265,7 +271,7 @@ func printColorReport(result *RunResult) {
 		fmt.Println()
 
 		fmt.Println(bold("Errors"))
-		fmt.Printf("errors count: %s\n", cyan(report.ErrCount))
+		fmt.Printf("errors count: %s  query timeouts: %s\n", cyan(report.ErrCount), cyan(report.TimeoutsTotal))
 		if len(report.TopErrors) == 0 {
 			fmt.Println(green("No errors recorded."))
 		} else {

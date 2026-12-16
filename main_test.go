@@ -31,7 +31,15 @@ func (cliDriver) Open(string) (driver.Conn, error)  { cliOpens.Add(1); return &c
 func (cliConn) Close() error                        { return nil }
 func (cliConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected transaction") }
 func (cliConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }
-func (c *cliConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *cliConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if query == "DELETE FROM timeout_all" || (query == "DELETE FROM timeout_once" && !c.failedOnce) {
+		c.failedOnce = true
+		if _, ok := ctx.Deadline(); !ok {
+			return nil, errors.New("missing query deadline")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if query == "DELETE FROM failing" || (query == "DELETE FROM partial" && !c.failedOnce) {
 		c.failedOnce = true
 		return nil, errors.New("synthetic failure")

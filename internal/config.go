@@ -66,13 +66,14 @@ type WorkflowConfig struct {
 // ScenarioConfig defines one specific load testing scenario.
 // Either Duration or Iterations must be set (but not both).
 type ScenarioConfig struct {
-	Name            string           `toml:"name" json:"name"`             // Scenario name
-	Iterations      int              `toml:"iterations" json:"iterations"` // Number of iterations per thread
-	Duration        time.Duration    `toml:"duration" json:"duration"`     // Total duration of the scenario
-	Threads         int              `toml:"threads" json:"threads"`       // Number of concurrent threads
-	Pacing          time.Duration    `toml:"pacing" json:"pacing"`         // Minimum interval between iteration starts
-	RampUp          time.Duration    `toml:"ramp_up" json:"ramp_up"`       // Time to ramp from 0 to N threads
-	StatementConfig *StatementConfig `toml:"statement" json:"statement"`   // SQL statement to execute
+	Name            string           `toml:"name" json:"name"`                   // Scenario name
+	Iterations      int              `toml:"iterations" json:"iterations"`       // Number of iterations per thread
+	Duration        time.Duration    `toml:"duration" json:"duration"`           // Total duration of the scenario
+	QueryTimeout    time.Duration    `toml:"query_timeout" json:"query_timeout"` // Per attempt, zero disables the limit
+	Threads         int              `toml:"threads" json:"threads"`             // Number of concurrent threads
+	Pacing          time.Duration    `toml:"pacing" json:"pacing"`               // Minimum interval between iteration starts
+	RampUp          time.Duration    `toml:"ramp_up" json:"ramp_up"`             // Time to ramp from 0 to N threads
+	StatementConfig *StatementConfig `toml:"statement" json:"statement"`         // SQL statement to execute
 }
 
 // StatementConfig holds the SQL query definition used by each scenario.
@@ -207,6 +208,8 @@ func validateScenario(sc *ScenarioConfig) error {
 		return errors.New("duration cannot be negative")
 	case sc.Iterations < 0:
 		return errors.New("iterations cannot be negative")
+	case sc.QueryTimeout < 0:
+		return errors.New("query_timeout cannot be negative")
 	case sc.Pacing < 0:
 		return errors.New("pacing cannot be negative")
 	case sc.RampUp < 0:

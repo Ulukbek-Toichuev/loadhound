@@ -25,6 +25,7 @@ dsn = "private-dsn-marker"
 name = "read"
 threads = 4
 iterations = 250
+query_timeout = "1.5s"
 [workflow.scenarios.statement]
 query = "SELECT private_sql_marker"
 args = "randIntRange 12 34"
@@ -56,7 +57,7 @@ func TestValidateOfflineCLI(t *testing.T) {
 		"Configuration valid (offline)", "Driver: cli-test", "Scenarios: 2",
 		`1. "read"  threads=4  iterations=250 per thread  planned_attempts=1000`,
 		`2. "write"  threads=2  duration=20s  pacing=500ms  ramp_up=2s`,
-		"operation=query  prepared=true", "operation=exec  prepared=false",
+		"query_timeout=1.5s  operation=query  prepared=true", "query_timeout=0s  operation=exec  prepared=false",
 	} {
 		require.Contains(t, out, text)
 	}
@@ -94,6 +95,9 @@ func TestValidateAndRunShareLocalErrors(t *testing.T) {
 		{"private-dsn-marker", "", "dsn"},
 		{"threads = 2", "threads = 0", "scenario 2 (write): threads"},
 		{"iterations = 250", "iteratons = 250", "iteratons"},
+		{`query_timeout = "1.5s"`, `query_timeout = "-1ns"`, "scenario 1 (read): query_timeout cannot be negative"},
+		{`query_timeout = "1.5s"`, `query_timeout = "soon"`, "query_timeout"},
+		{"query_timeout", "query_timout", "query_timout"},
 		{"debug", "bogus", "output.log.level"},
 		{"randIntRange 12 34", "randIntRange 12 12", "scenario 1 (read): statement.args"},
 		{"SELECT private_sql_marker", "-- unknown", "scenario 1 (read): statement.query"},

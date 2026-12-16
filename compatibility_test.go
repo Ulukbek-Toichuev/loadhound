@@ -171,6 +171,7 @@ func checkNumericReport(t *testing.T, report map[string]any) {
 	require.True(t, ok)
 	success := total - failed
 	require.Equal(t, success, m["successful_total"])
+	require.Equal(t, 0.0, m["timeouts_total"])
 	require.Equal(t, success, m["rows_affected"])
 	require.Equal(t, 0.0, m["rows_read"])
 	duration, err := time.ParseDuration(fmt.Sprint(report["scenario_duration"]))
@@ -216,5 +217,65 @@ func checkNumericReport(t *testing.T, report map[string]any) {
 	require.Contains(t, report, "p99_resp_time")
 	if total == 0 {
 		require.Nil(t, report["p99_resp_time"])
+	}
+}
+
+func TestCLIQueryTimeout(t *testing.T) {
+	const config = `[db]
+driver="cli-test"
+dsn="local"
+[[workflow.scenarios]]
+threads=1
+iterations=2
+query_timeout="50ms"
+[workflow.scenarios.statement]
+query="DELETE FROM %s"
+[output.report]
+to_console=true
+to_file=true
+`
+	for _, tc := range []struct {
+		table, status  string
+		timeouts, exit int
+	}{
+		{"timeout_once", "completed_with_errors", 1, 0},
+		{"timeout_all", "failed", 2, 1},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "test.toml"), []byte(fmt.Sprintf(config, tc.table)), 0600))
+			output := cliProcess(t, dir, tc.exit, "-run", "test.toml")
+			require.Contains(t, output, "status: "+tc.status)
+			require.Contains(t, output, fmt.Sprintf("query timeouts: %d", tc.timeouts))
+			files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			data, err := os.ReadFile(filepath.Clean(files[0]))
+			require.NoError(t, err)
+			var doc struct {
+				Workflow struct {
+					Scenarios []struct {
+						QueryTimeout string `json:"query_timeout"`
+						Report       struct {
+							Status     string         `json:"status"`
+							StopReason string         `json:"stop_reason"`
+							Queries    int            `json:"queries_total"`
+							Errors     int            `json:"err_total"`
+							Metrics    map[string]any `json:"metrics"`
+						} `json:"report"`
+					} `json:"scenarios"`
+				} `json:"workflow"`
+			}
+			require.NoError(t, json.Unmarshal(data, &doc))
+			require.Len(t, doc.Workflow.Scenarios, 1)
+			sc := doc.Workflow.Scenarios[0]
+			require.Equal(t, "50ms", sc.QueryTimeout)
+			require.Equal(t, tc.status, sc.Report.Status)
+			require.Equal(t, "iterations", sc.Report.StopReason)
+			require.Equal(t, 2, sc.Report.Queries)
+			require.Equal(t, tc.timeouts, sc.Report.Errors)
+			require.Equal(t, float64(tc.timeouts), sc.Report.Metrics["timeouts_total"])
+			require.Equal(t, float64(2-tc.timeouts), sc.Report.Metrics["successful_total"])
+		})
 	}
 }

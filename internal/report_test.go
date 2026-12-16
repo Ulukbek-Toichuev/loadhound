@@ -131,7 +131,7 @@ func TestJSONAllFailedKeepsMissingSuccessSeparateFromZero(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `{
 		"duration_ms": 1.25, "qps": 800, "failed_rate_pct": 100, "success_rate_pct": 0,
-		"successful_total": 0, "rows_read": 1, "rows_affected": 0,
+		"successful_total": 0, "timeouts_total": 0, "rows_read": 1, "rows_affected": 0,
 		"latency_all_ms": {
 			"count": 1, "min": 0.000001, "max": 0.000001,
 			"p50": 0.000001, "p90": 0.000001, "p95": 0.000001, "p99": 0.000001

@@ -116,7 +116,7 @@ func initScenarios(ctx context.Context, logger *zerolog.Logger, plans []scenario
 		plan := &plans[idx]
 		cfg := &plan.cfg
 		scLogger := logger.With().Str("scenario_name", cfg.Name).Int("scenario_id", idx).Logger()
-		stmt, err := plan.statement.bind(ctx, client, cfg.Pacing)
+		stmt, err := plan.statement.bind(ctx, client, cfg.Pacing, cfg.QueryTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("scenario %d (%s): failed to create statement executor: %w", idx+1, cfg.Name, err)
 		}
@@ -159,27 +159,48 @@ type ExecFunc func(ctx context.Context) *QueryResult
 
 // bind creates resources local to this run. The plan already contains the
 // resolved SQL and generator functions. Values are generated on each attempt.
-func (s statementPlan) bind(ctx context.Context, client *SQLClient, pacing time.Duration) (*StatementExecutor, error) {
+func (s statementPlan) bind(ctx context.Context, client *SQLClient, pacing, queryTimeout time.Duration) (*StatementExecutor, error) {
 	executor := &StatementExecutor{Query: s.query, Pacing: pacing}
-	if len(s.generators) == 0 {
-		execute := client.QueryContext
-		if s.kind == "exec" {
-			execute = client.ExecContext
-		}
-		executor.Fn = func(ctx context.Context) *QueryResult { return execute(ctx, s.query) }
-		return executor, nil
-	}
-	stmt, err := client.Prepare(ctx, s.query)
-	if err != nil {
-		return nil, err
-	}
-	executor.stmtClient = stmt
-	execute := stmt.StmtQueryContext
+	execute := client.QueryContext
 	if s.kind == "exec" {
-		execute = stmt.StmtExecContext
+		execute = client.ExecContext
 	}
-	executor.Fn = func(ctx context.Context) *QueryResult { return execute(ctx, s.query, getArgs(s.generators)...) }
+	if len(s.generators) > 0 {
+		stmt, err := client.Prepare(ctx, s.query)
+		if err != nil {
+			return nil, err
+		}
+		executor.stmtClient = stmt
+		execute = stmt.StmtQueryContext
+		if s.kind == "exec" {
+			execute = stmt.StmtExecContext
+		}
+	}
+
+	// Only the database call (including waiting for a connection and draining
+	// rows) is subject to the query deadline. Each attempt owns its timer.
+	executor.Fn = func(ctx context.Context) *QueryResult {
+		var args []any
+		if len(s.generators) > 0 {
+			args = getArgs(s.generators)
+		}
+		if queryTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = withQueryDeadline(ctx, time.Now().Add(queryTimeout))
+			defer cancel()
+		}
+		return execute(ctx, s.query, args...)
+	}
 	return executor, nil
+}
+
+// Give an equal deadline to the parent. Creating a second timer for the
+// same instant would let timer scheduling decide which cause gets recorded.
+func withQueryDeadline(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if limit, ok := parent.Deadline(); ok && !deadline.Before(limit) {
+		return context.WithCancel(parent)
+	}
+	return context.WithDeadlineCause(parent, deadline, errQueryTimeout)
 }
 
 // Get list of values for SQL query from functions

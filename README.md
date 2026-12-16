@@ -124,12 +124,37 @@ All scenarios run concurrently using one connection pool. Setting `max_idle_conn
 | `threads` | int | Yes | Number of concurrent threads | Must be >= 1 | `4` |
 | `pacing` | duration | No | Minimum interval between starts on one thread | Cannot exceed duration | `"1s"`, `"500ms"` |
 | `ramp_up` | duration | No | Time to start all threads | Included in duration | `"10s"` |
+| `query_timeout` | duration | No | Client-side limit for each SQL attempt | Non-negative, defaults to `"0s"` (disabled) | `"250ms"`, `"2s"` |
 
 *Either `iterations` or `duration` must be specified, but not both.
 
 With `ramp_up`, the first thread starts at `ramp_up / threads` and the last at `ramp_up` if time permits. No new workers are needed once the deadline is reached. Leave time after the ramp for the full load. Without a ramp, all threads start immediately.
 
 Each thread waits for the previous query to finish. If a query takes 200 ms and `pacing = "1s"`, the next start is around 800 ms later. There is no pacing delay after the last iteration.
+
+#### Per-query timeout
+
+Set `query_timeout` on `[[workflow.scenarios]]`. Each attempt gets a fresh
+deadline after argument generation. The limit covers waiting for a pooled
+connection, executing SQL, reading rows and closing the result set. It applies
+to direct and prepared statements. Preparation, ramp-up and pacing are outside
+the limit. Omit the field or set it to `"0s"` to keep the previous behavior.
+Remove the field before running the same file with v0.2.1.
+
+A timed-out attempt counts once toward `queries_total`, `err_total` and
+`report.metrics.timeouts_total`. It contributes to all-attempt latency. The
+worker proceeds to the next scheduled iteration while the scenario is active.
+LoadHound does not retry the interrupted statement.
+
+The earliest deadline wins. The scenario takes precedence on a tie. If its
+`duration` expires first or the run is canceled, an interrupted query counts
+as an error without increasing `timeouts_total`. A timeout reported independently
+by the driver or database is also an ordinary query error. A successful return
+stays successful.
+
+Cancellation depends on driver support. A call can take longer than its limit
+to return, and a timeout does not guarantee that a write was rolled back.
+Check the database state before repeating a write.
 
 #### Statement Configuration (`[workflow.scenarios.statement]`)
 
@@ -188,6 +213,7 @@ name="select_scenario"
 duration="20s"
 threads=4
 pacing="1s"
+query_timeout="250ms"
 
 [workflow.scenarios.statement]
 name="select"
@@ -224,7 +250,7 @@ Run `loadhound -validate smoke.toml` to inspect the Quick Start example.
 Configuration valid (offline)
 Driver: postgres
 Scenarios: 1
-  1. "smoke"  threads=2  iterations=5 per thread  planned_attempts=10  pacing=100ms  ramp_up=0s  operation=query  prepared=false
+  1. "smoke"  threads=2  iterations=5 per thread  planned_attempts=10  pacing=100ms  ramp_up=0s  query_timeout=0s  operation=query  prepared=false
 ```
 
 `planned_attempts` is the number of threads multiplied by the iterations per
@@ -232,7 +258,7 @@ thread. A duration-based scenario shows its time limit instead. The plan lists
 each scenario in file order and omits the DSN, SQL and generator arguments.
 
 Both commands use the same local checks for TOML keys, required fields, driver
-name, pool settings, scheduling, log level, SQL source, statement type and
+name, pool settings, scheduling, query timeout, log level, SQL source, statement type and
 generator arguments. Relative SQL paths resolve from the TOML directory.
 `-validate` returns 0 on success and 1 on error. It never connects to the
 database or creates report or log files, even when file output is enabled.
@@ -283,6 +309,7 @@ waits can add up to more than the elapsed run time.
 - `threads_total` counts launched workers. The configured `threads` is the requested count.
 - `metrics.duration_ms` includes ramp-up and pacing. `metrics.qps` divides all attempts, including failures, by elapsed seconds. The original `qps` is still a string rounded to two decimals.
 - `metrics.failed_rate_pct` and `metrics.success_rate_pct` are percentages from 0 to 100. Both are `null` when no queries ran. `metrics.successful_total` counts successful attempts.
+- `metrics.timeouts_total` counts errors caused by the per-query limit. When enabled, the configured duration appears at `workflow.scenarios[i].query_timeout`.
 - `metrics.latency_all_ms` includes failures. `metrics.latency_success_ms` excludes them. Both include connection waits, execution, reading and closing rows, and exclude argument generation and pacing.
 - Each distribution has a sample count, exact min and max, and p50, p90, p95 and p99 estimated from merged worker t-digests. With few samples a single query can strongly influence p99. The string fields such as `p99_resp_time` describe all attempts.
 - Numeric durations use milliseconds and preserve fractional values. An empty distribution has `count: 0` and `null` timings (`N/A` in the console). A measured zero is `0`.
@@ -323,6 +350,7 @@ The following example shows the `report` object for a completed scenario.
     "success_rate_pct": 100,
     "failed_rate_pct": 0,
     "successful_total": 30,
+    "timeouts_total": 0,
     "rows_read": 90,
     "rows_affected": 0,
     "latency_all_ms": {
@@ -357,7 +385,7 @@ return a nonzero exit code.
 go test ./...
 go test -race -coverprofile=cover.out ./...
 go tool cover -func=cover.out
-go test -run '^$' -bench BenchmarkMetric -benchmem -count=5 ./internal
+go test -run '^$' -bench 'Benchmark(Metric|QueryTimeout)' -benchmem -count=5 ./internal
 ```
 
 The race detector needs cgo and a compatible C compiler. The regular tests

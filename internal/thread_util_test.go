@@ -21,7 +21,7 @@ import (
 func TestInitThreads(t *testing.T) {
 	stmt, err := compileStatement(&StatementConfig{Query: "SELECT * FROM users;"}, ".")
 	require.NoError(t, err)
-	mockExecutor, err := stmt.bind(context.Background(), nil, time.Second)
+	mockExecutor, err := stmt.bind(context.Background(), nil, time.Second, 0)
 	require.NoError(t, err)
 	tests := []struct {
 		name    string

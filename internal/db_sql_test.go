@@ -28,6 +28,7 @@ import (
 
 // Exercise database/sql itself, including deferred reads and resource cleanup.
 type testDriver struct {
+	beforeCall                                              func(context.Context, string) error
 	queryStarted                                            chan struct{}
 	pingErr, closeErr                                       error
 	opens, closes, prepares, releases, rowsClosed, attempts atomic.Int64
@@ -38,6 +39,7 @@ type testStmt struct {
 	query string
 }
 type testRows struct {
+	ctx   context.Context
 	db    *testDriver
 	query string
 	read  bool
@@ -72,26 +74,47 @@ func (c *testConn) QueryContext(ctx context.Context, q string, _ []driver.NamedV
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return c.db.query(q)
+	return c.db.query(ctx, q)
 }
-func (c *testConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+func (c *testConn) ExecContext(ctx context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+	return c.db.exec(ctx, q)
+}
+func (s *testStmt) NumInput() int { return 1 }
+func (s *testStmt) Close() error  { s.db.releases.Add(1); return nil }
+func (s *testStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, errors.New("expected ExecContext")
+}
+func (s *testStmt) Query([]driver.Value) (driver.Rows, error) {
+	return nil, errors.New("expected QueryContext")
+}
+func (s *testStmt) ExecContext(ctx context.Context, _ []driver.NamedValue) (driver.Result, error) {
+	return s.db.exec(ctx, s.query)
+}
+func (s *testStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if s.query == "SELECT private_sql_marker, ?" {
+		return nil, fmt.Errorf("driver echoed private-dsn-marker SQL %s value '%v'", s.query, args[0].Value)
+	}
+	return s.db.query(ctx, s.query)
+}
+func (d *testDriver) exec(ctx context.Context, q string) (driver.Result, error) {
+	if d.beforeCall != nil {
+		if err := d.beforeCall(ctx, q); err != nil {
+			return nil, err
+		}
+	}
 	return driver.RowsAffected(3), nil
 }
-func (s *testStmt) NumInput() int                              { return 1 }
-func (s *testStmt) Close() error                               { s.db.releases.Add(1); return nil }
-func (s *testStmt) Exec([]driver.Value) (driver.Result, error) { return driver.RowsAffected(3), nil }
-func (s *testStmt) Query(args []driver.Value) (driver.Rows, error) {
-	if s.query == "SELECT private_sql_marker, ?" {
-		return nil, fmt.Errorf("driver echoed private-dsn-marker SQL %s value '%v'", s.query, args[0])
+func (d *testDriver) query(ctx context.Context, q string) (driver.Rows, error) {
+	if d.beforeCall != nil {
+		if err := d.beforeCall(ctx, q); err != nil {
+			return nil, err
+		}
 	}
-	return s.db.query(s.query)
-}
-func (d *testDriver) query(q string) (driver.Rows, error) {
 	n := d.attempts.Add(1)
 	if q == "SELECT fail" || (q == "SELECT partial" && n == 1) {
 		return nil, errors.New("query failed")
 	}
-	return &testRows{db: d, query: q}, nil
+	return &testRows{ctx: ctx, db: d, query: q}, nil
 }
 func (r *testRows) Columns() []string { return []string{"number"} }
 func (r *testRows) Close() error {
@@ -106,6 +129,10 @@ const readDelay = 15 * time.Millisecond
 
 func (r *testRows) Next(dest []driver.Value) error {
 	if r.read {
+		if r.query == "SELECT timeout_read" {
+			<-r.ctx.Done()
+			return r.ctx.Err()
+		}
 		if r.query == "SELECT late_error" {
 			time.Sleep(readDelay)
 			return errors.New("read failed")
@@ -144,7 +171,7 @@ func TestQueryTimingAndDispatch(t *testing.T) {
 			t.Run(args+"/"+tc.query, func(t *testing.T) {
 				stmt, err := compileStatement(&StatementConfig{Query: tc.query, Args: args}, ".")
 				require.NoError(t, err)
-				executor, err := stmt.bind(ctx, db, 0)
+				executor, err := stmt.bind(ctx, db, 0, 0)
 				require.NoError(t, err)
 				result := executor.Fn(ctx)
 				require.NoError(t, executor.Close())
@@ -227,7 +254,7 @@ func TestSQLCleanup(t *testing.T) {
 
 func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	dir := useTempWorkingDir(t)
-	sc := &ScenarioConfig{Threads: 1, Iterations: 10, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
+	sc := &ScenarioConfig{Threads: 1, Iterations: 10, QueryTimeout: time.Hour, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
 	cfg, d := testWorkflow(sc)
 	cfg.OutputConfig.ReportConfig.ToFile = true
 	d.queryStarted = make(chan struct{})
@@ -253,6 +280,7 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.Len(t, result.Scenarios, 1)
 	canceled := result.Scenarios[0]
 	require.Equal(t, "canceled", canceled.Status)
+	require.Zero(t, canceled.TimeoutsTotal)
 	require.EqualValues(t, 1, canceled.QueriesTotal)
 	require.EqualValues(t, 1, canceled.ThreadsTotal)
 	require.NoError(t, GenerateReport(result, cfg.OutputConfig))
@@ -266,6 +294,7 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &doc))
 	require.Len(t, doc.Workflow.Scenarios, 1)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.Status)
+	require.Zero(t, doc.Workflow.Scenarios[0].Report.Metrics.TimeoutsTotal)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.StopReason)
 	require.EqualValues(t, 1, doc.Workflow.Scenarios[0].Report.Metrics.LatencyAllMS.Count)
 	require.Equal(t, latencyMS{}, doc.Workflow.Scenarios[0].Report.Metrics.LatencySuccessMS)

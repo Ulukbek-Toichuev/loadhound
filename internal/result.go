@@ -49,6 +49,7 @@ type ScenarioResult struct {
 	IterationsTotal   int64
 	QueriesTotal      int64
 	SuccessfulTotal   int64
+	TimeoutsTotal     int64 // Subset of ErrCount caused by query_timeout.
 	QPS               float64
 	SuccessRate       float64       // Percentage of all attempts.
 	FailedRate        float64       // Percentage of all attempts.
@@ -66,9 +67,9 @@ type ScenarioResult struct {
 }
 
 type scenarioSettings struct {
-	iterations, threads              int
-	duration, pacing, rampUp         time.Duration
-	statementName, pathToQuery, args string
+	iterations, threads                    int
+	duration, pacing, rampUp, queryTimeout time.Duration
+	statementName, pathToQuery, args       string
 }
 
 // A nil *LatencyStats denotes no samples. A measured zero is a valid duration.
@@ -126,6 +127,7 @@ func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 			duration:      cfg.Duration,
 			pacing:        cfg.Pacing,
 			rampUp:        cfg.RampUp,
+			queryTimeout:  cfg.QueryTimeout,
 			statementName: stmt.Name,
 			pathToQuery:   stmt.PathToQuery,
 			args:          stmt.Args,
@@ -143,6 +145,7 @@ func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 		RowsAffected:      m.RowsAffected,
 		RowsAffectedTotal: m.RowsRead + m.RowsAffected,
 		ErrCount:          m.ErrorsTotal,
+		TimeoutsTotal:     m.TimeoutsTotal,
 		TopErrors:         getTopErrors(m.ErrMap),
 		TopErrorCounts:    make(map[string]int64),
 	}

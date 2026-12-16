@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -69,7 +70,7 @@ func TestPlanCompilesSQLOnceAndBindsPerRun(t *testing.T) {
 }
 
 func TestPlanOwnsItsInputs(t *testing.T) {
-	cfg, d := testWorkflow(&ScenarioConfig{Name: "original", Threads: 1, Iterations: 2, StatementConfig: &StatementConfig{Query: "SELECT 1"}})
+	cfg, d := testWorkflow(&ScenarioConfig{Name: "original", Threads: 1, Iterations: 2, QueryTimeout: time.Minute, StatementConfig: &StatementConfig{Query: "SELECT 1"}})
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 2}
 	cfg.OutputConfig.LogConfig = &LogConfig{Level: "warn", ToConsole: true}
 	plan := mustPlan(t, cfg)
@@ -77,6 +78,7 @@ func TestPlanOwnsItsInputs(t *testing.T) {
 	cfg.DbConfig.Driver = "missing"
 	cfg.DbConfig.ConnPoolCfg.MaxOpenConnections = 10
 	cfg.WorkflowConfig.Scenarios[0].Iterations = 42
+	cfg.WorkflowConfig.Scenarios[0].QueryTimeout = time.Nanosecond
 	cfg.WorkflowConfig.Scenarios[0].StatementConfig.Query = "SELECT fail"
 	cfg.WorkflowConfig.Scenarios[0].StatementConfig.Name = "changed"
 	cfg.OutputConfig.LogConfig.Level = "invalid"
@@ -97,6 +99,7 @@ func TestPlanOwnsItsInputs(t *testing.T) {
 	require.EqualValues(t, 2, d.attempts.Load())
 	require.Equal(t, 2, result.ConnPool.MaxOpenConnections)
 	require.Empty(t, result.Scenarios[0].settings.statementName)
+	require.Equal(t, time.Minute, result.Scenarios[0].settings.queryTimeout)
 }
 
 func TestPlanAttemptCount(t *testing.T) {

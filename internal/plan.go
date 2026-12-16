@@ -138,7 +138,7 @@ func (p *ExecutionPlan) Summary() string {
 		} else {
 			fmt.Fprintf(&b, "  iterations=%d per thread  planned_attempts=%d", sc.Iterations, sp.attempts)
 		}
-		fmt.Fprintf(&b, "  pacing=%s  ramp_up=%s  operation=%s  prepared=%t\n", sc.Pacing, sc.RampUp, sp.statement.kind, len(sp.statement.generators) > 0)
+		fmt.Fprintf(&b, "  pacing=%s  ramp_up=%s  query_timeout=%s  operation=%s  prepared=%t\n", sc.Pacing, sc.RampUp, sc.QueryTimeout, sp.statement.kind, len(sp.statement.generators) > 0)
 	}
 	return b.String()
 }

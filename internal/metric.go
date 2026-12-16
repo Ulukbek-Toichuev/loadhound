@@ -32,10 +32,11 @@ type Metric struct {
 	ThreadsTotal    int64
 
 	// Query result
-	RowsRead     int64
-	RowsAffected int64
-	QueriesTotal int64
-	ErrorsTotal  int64
+	RowsRead      int64
+	RowsAffected  int64
+	QueriesTotal  int64
+	ErrorsTotal   int64
+	TimeoutsTotal int64
 
 	// Error tracking
 	ErrMap map[string]int64
@@ -157,6 +158,9 @@ func (m *Metric) SubmitQueryResult(q *QueryResult) error {
 	m.QueriesTotal++
 	if q.Err != nil {
 		m.ErrorsTotal++
+		if q.TimedOut {
+			m.TimeoutsTotal++
+		}
 		m.ErrMap[q.Err.Error()]++
 	}
 	return nil
@@ -179,6 +183,7 @@ func (m *Metric) Merge(worker *Metric) error {
 	m.RowsAffected += sample.RowsAffected
 	m.QueriesTotal += sample.QueriesTotal
 	m.ErrorsTotal += sample.ErrorsTotal
+	m.TimeoutsTotal += sample.TimeoutsTotal
 	for msg, count := range sample.ErrMap {
 		m.ErrMap[msg] += count
 	}
@@ -207,6 +212,7 @@ func (m *Metric) GetSnapshot() *Metric {
 		RowsAffected:    m.RowsAffected,
 		QueriesTotal:    m.QueriesTotal,
 		ErrorsTotal:     m.ErrorsTotal,
+		TimeoutsTotal:   m.TimeoutsTotal,
 		ErrMap:          errMapCopy,
 	}
 }
