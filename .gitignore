@@ -42,6 +42,10 @@ go.work.sum
 # .json files
 *.json
 
+# Sanitized CLI compatibility fixtures
+!internal/testdata/v0.2.1/report.toml
+!internal/testdata/v0.2.1/report.json
+
 # .vscode directory
 .vscode
 

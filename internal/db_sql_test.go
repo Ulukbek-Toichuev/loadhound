@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -217,8 +219,10 @@ func TestSQLCleanup(t *testing.T) {
 }
 
 func TestWorkflowCancellationPreservesReport(t *testing.T) {
+	dir := useTempWorkingDir(t)
 	sc := &ScenarioConfig{Threads: 1, Iterations: 10, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
 	cfg, d := testWorkflow(sc)
+	cfg.OutputConfig.ReportConfig.ToFile = true
 	d.queryStarted = make(chan struct{})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -237,6 +241,20 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.EqualValues(t, 1, sc.Report.QueriesTotal)
 	require.EqualValues(t, 1, sc.Report.ThreadsTotal)
 	require.EqualValues(t, 1, d.closes.Load())
+	files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(filepath.Clean(files[0]))
+	require.NoError(t, err)
+	var doc struct {
+		Workflow struct {
+			Scenarios []struct{ Report Report }
+		}
+	}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	require.Len(t, doc.Workflow.Scenarios, 1)
+	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.Status)
+	require.EqualValues(t, 1, doc.Workflow.Scenarios[0].Report.QueriesTotal)
 }
 
 func TestWorkflowOutcome(t *testing.T) {

@@ -22,14 +22,15 @@ import (
 )
 
 type cliDriver struct{}
-type cliConn struct{}
+type cliConn struct{ failedOnce bool }
 
-func (cliDriver) Open(string) (driver.Conn, error)  { return cliConn{}, nil }
+func (cliDriver) Open(string) (driver.Conn, error)  { return &cliConn{}, nil }
 func (cliConn) Close() error                        { return nil }
 func (cliConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected transaction") }
 func (cliConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }
-func (cliConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	if query == "DELETE FROM failing" {
+func (c *cliConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if query == "DELETE FROM failing" || (query == "DELETE FROM partial" && !c.failedOnce) {
+		c.failedOnce = true
 		return nil, errors.New("synthetic failure")
 	}
 	return driver.RowsAffected(1), nil

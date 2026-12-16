@@ -1,0 +1,44 @@
+[db]
+driver = "cli-test"
+dsn = "private-test-marker"
+
+[db.conn_pool]
+max_open_connections = 1
+max_idle_connections = 1
+conn_max_idle_time = "30s"
+conn_max_lifetime = "1m"
+
+[[workflow.scenarios]]
+name = "write"
+threads = 1
+iterations = 3
+pacing = "1ms"
+
+[workflow.scenarios.statement]
+name = "partial"
+query = "DELETE FROM partial"
+
+[[workflow.scenarios]]
+name = "write"
+threads = 2
+iterations = 2
+
+[workflow.scenarios.statement]
+name = "ok"
+query = "DELETE FROM ok"
+
+[[workflow.scenarios]]
+name = "no samples"
+threads = 1
+duration = "5ms"
+ramp_up = "1h"
+
+[workflow.scenarios.statement]
+query = "DELETE FROM never_started"
+
+[output.report]
+to_file = true
+to_console = true
+
+[output.log]
+to_console = true

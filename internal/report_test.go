@@ -19,13 +19,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReportAndLogFiles(t *testing.T) {
+func useTempWorkingDir(t *testing.T) string {
+	t.Helper()
 	// Files are created in the process working directory. Keep this test serial.
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
 	dir := t.TempDir()
 	require.NoError(t, os.Chdir(dir))
 	t.Cleanup(func() { require.NoError(t, os.Chdir(cwd)) })
+	return dir
+}
+
+func TestReportAndLogFiles(t *testing.T) {
+	dir := useTempWorkingDir(t)
 	sc := &ScenarioConfig{Threads: 1, Iterations: 2, StatementConfig: &StatementConfig{Query: "SELECT 123456789"}}
 	cfg, _ := testWorkflow(sc)
 	cfg.OutputConfig.LogConfig = &LogConfig{ToFile: true}
