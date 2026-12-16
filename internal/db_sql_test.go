@@ -29,7 +29,7 @@ import (
 // Exercise database/sql itself, including deferred reads and resource cleanup.
 type testDriver struct {
 	queryStarted                                            chan struct{}
-	pingErr                                                 error
+	pingErr, closeErr                                       error
 	opens, closes, prepares, releases, rowsClosed, attempts atomic.Int64
 }
 type testConn struct{ db *testDriver }
@@ -58,7 +58,7 @@ func (d *testDriver) Open(string) (driver.Conn, error) {
 }
 func (c *testConn) Ping(context.Context) error { return c.db.pingErr }
 func (c *testConn) Begin() (driver.Tx, error)  { return nil, errors.New("unexpected transaction") }
-func (c *testConn) Close() error               { c.db.closes.Add(1); return nil }
+func (c *testConn) Close() error               { c.db.closes.Add(1); return c.db.closeErr }
 func (c *testConn) Prepare(q string) (driver.Stmt, error) {
 	if q == "SELECT bad_prepare" {
 		return nil, errors.New("prepare failed")
@@ -210,7 +210,7 @@ func TestSQLCleanup(t *testing.T) {
 		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT ?", Args: "randBool"}},
 		{Threads: 1, Iterations: 1, StatementConfig: &StatementConfig{Query: "SELECT bad_prepare", Args: "randBool"}},
 	}
-	_, _, _, err = initScenarios(ctx, &logger, scenarios, client)
+	_, err = initScenarios(ctx, &logger, scenarios, client)
 	require.ErrorContains(t, err, "prepare failed")
 	require.EqualValues(t, 1, d.releases.Load())
 	_, _, err = NewExecFunc(ctx, client, "unknown", "randBool")
@@ -228,7 +228,12 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	defer cancel()
 	logger := zerolog.Nop()
 	done := make(chan error, 1)
-	go func() { done <- NewWorkflow(cfg, &logger).Run(ctx) }()
+	var result *RunResult
+	go func() {
+		var err error
+		result, err = NewWorkflow(cfg, &logger).Run(ctx)
+		done <- err
+	}()
 	select {
 	case <-d.queryStarted:
 		cancel()
@@ -236,21 +241,20 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 		t.Fatal("query never started")
 	}
 	require.ErrorIs(t, <-done, context.Canceled)
-	require.NotNil(t, sc.Report)
-	require.Equal(t, "canceled", sc.Report.Status)
-	require.EqualValues(t, 1, sc.Report.QueriesTotal)
-	require.EqualValues(t, 1, sc.Report.ThreadsTotal)
+	require.NotNil(t, result)
+	require.Len(t, result.Scenarios, 1)
+	canceled := result.Scenarios[0]
+	require.Equal(t, "canceled", canceled.Status)
+	require.EqualValues(t, 1, canceled.QueriesTotal)
+	require.EqualValues(t, 1, canceled.ThreadsTotal)
+	require.NoError(t, GenerateReport(result, cfg.OutputConfig))
 	require.EqualValues(t, 1, d.closes.Load())
 	files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	data, err := os.ReadFile(filepath.Clean(files[0]))
 	require.NoError(t, err)
-	var doc struct {
-		Workflow struct {
-			Scenarios []struct{ Report Report }
-		}
-	}
+	var doc reportDocument
 	require.NoError(t, json.Unmarshal(data, &doc))
 	require.Len(t, doc.Workflow.Scenarios, 1)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.Status)
@@ -272,20 +276,22 @@ func TestWorkflowOutcome(t *testing.T) {
 			cfg, d := testWorkflow(sc)
 			var logs bytes.Buffer
 			logger := zerolog.New(&logs).Level(zerolog.TraceLevel)
-			err := NewWorkflow(cfg, &logger).Run(context.Background())
+			result, err := NewWorkflow(cfg, &logger).Run(context.Background())
 			if tc.wantErr {
 				require.ErrorContains(t, err, "all 3 queries failed")
 			} else {
 				require.NoError(t, err)
 			}
-			require.NotNil(t, sc.Report)
-			require.Equal(t, tc.status, sc.Report.Status)
-			require.EqualValues(t, 3, sc.Report.QueriesTotal)
-			require.Equal(t, tc.failed, sc.Report.ErrCount)
+			require.NotNil(t, result)
+			require.Len(t, result.Scenarios, 1)
+			outcome := result.Scenarios[0]
+			require.Equal(t, tc.status, outcome.Status)
+			require.EqualValues(t, 3, outcome.QueriesTotal)
+			require.Equal(t, tc.failed, outcome.ErrCount)
 			require.EqualValues(t, 3-tc.failed, bytes.Count(logs.Bytes(), []byte("Query executed successfully")))
 			require.EqualValues(t, tc.failed, bytes.Count(logs.Bytes(), []byte("Query execution failed")))
 			require.NotContains(t, logs.String(), "All scenarios completed successfully")
-			data, err := json.Marshal(cfg)
+			data, err := json.Marshal(newReportDocument(result, cfg.OutputConfig))
 			require.NoError(t, err)
 			for _, out := range []string{string(data), logs.String()} {
 				require.NotContains(t, out, cfg.DbConfig.Dsn)
@@ -302,14 +308,21 @@ func TestWorkflowReportsAllScenariosBeforeFailing(t *testing.T) {
 	b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "UPDATE t SET x=?", Args: "randBool"}}
 	cfg, d := testWorkflow(a, b)
 	cfg.DbConfig.ConnPoolCfg = &ConnPoolCfg{MaxOpenConnections: 1}
-	err := NewWorkflow(cfg, &logger).Run(context.Background())
+	result, err := NewWorkflow(cfg, &logger).Run(context.Background())
 	require.ErrorContains(t, err, "all 2 queries failed")
-	require.EqualValues(t, 2, a.Report.ErrCount)
-	require.EqualValues(t, 6, b.Report.QueriesTotal)
-	require.EqualValues(t, 2, b.Report.ThreadsTotal)
-	require.EqualValues(t, 18, b.Report.RowsAffectedTotal)
+	require.NotNil(t, result)
+	require.Len(t, result.Scenarios, 2)
+	require.EqualValues(t, 2, result.Scenarios[0].ErrCount)
+	require.EqualValues(t, 6, result.Scenarios[1].QueriesTotal)
+	require.EqualValues(t, 2, result.Scenarios[1].ThreadsTotal)
+	require.EqualValues(t, 18, result.Scenarios[1].RowsAffectedTotal)
 	require.Equal(t, d.prepares.Load(), d.releases.Load())
 	require.Equal(t, d.opens.Load(), d.closes.Load())
 	cfg.OutputConfig = nil
-	require.Error(t, NewWorkflow(cfg, &logger).Run(context.Background()))
+	silent, err := NewWorkflow(cfg, &logger).Run(context.Background())
+	require.Error(t, err)
+	require.NotNil(t, silent)
+	require.Len(t, silent.Scenarios, 2)
+	require.Equal(t, "failed", silent.Scenarios[0].Status)
+	require.Equal(t, "completed", silent.Scenarios[1].Status)
 }

@@ -71,7 +71,10 @@ func run(args []string) (runErr error) {
 	defer func() { runErr = errors.Join(runErr, logger.Close()) }()
 	printWelcome(&logger.Logger, *runFlag, len(cfg.WorkflowConfig.Scenarios))
 	workflow := internal.NewWorkflow(cfg, &logger.Logger)
-	if err := workflow.Run(globalCtx); err != nil {
+	result, err := workflow.Run(globalCtx)
+	// Failed and canceled scenarios still have useful partial results.
+	reportErr := internal.GenerateReport(result, cfg.OutputConfig)
+	if err := errors.Join(err, reportErr); err != nil {
 		logger.Error().Err(err).Msg("Test ended with errors")
 		return err
 	}

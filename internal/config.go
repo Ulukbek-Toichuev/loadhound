@@ -73,22 +73,6 @@ type ScenarioConfig struct {
 	Pacing          time.Duration    `toml:"pacing" json:"pacing"`         // Minimum interval between iteration starts
 	RampUp          time.Duration    `toml:"ramp_up" json:"ramp_up"`       // Time to ramp from 0 to N threads
 	StatementConfig *StatementConfig `toml:"statement" json:"statement"`   // SQL statement to execute
-	Report          *Report          `toml:"-" json:"report"`
-}
-
-func (sc *ScenarioConfig) MarshalJSON() ([]byte, error) {
-	type AliasSC ScenarioConfig
-	return json.Marshal(&struct {
-		Duration string `json:"duration"`
-		Pacing   string `json:"pacing"`
-		RampUp   string `json:"ramp_up"`
-		*AliasSC
-	}{
-		Duration: sc.Duration.String(),
-		Pacing:   sc.Pacing.String(),
-		RampUp:   sc.RampUp.String(),
-		AliasSC:  (*AliasSC)(sc),
-	})
 }
 
 // StatementConfig holds the SQL query definition used by each scenario.

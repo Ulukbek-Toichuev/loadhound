@@ -62,11 +62,13 @@ func TestDatabaseIntegration(t *testing.T) {
 			b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1 WHERE 1=" + tc.param, Args: "randIntRange 1 2"}}
 			run := &RunConfig{DbConfig: cfg, WorkflowConfig: &WorkflowConfig{Scenarios: []*ScenarioConfig{a, b}}, OutputConfig: &OutputConfig{ReportConfig: &ReportConfig{}}}
 			logger := zerolog.Nop()
-			require.NoError(t, NewWorkflow(run, &logger).Run(ctx))
-			for _, sc := range []*ScenarioConfig{a, b} {
-				require.Equal(t, "completed", sc.Report.Status)
-				require.EqualValues(t, 6, sc.Report.QueriesTotal)
-				require.EqualValues(t, 6, sc.Report.RowsAffectedTotal)
+			result, err := NewWorkflow(run, &logger).Run(ctx)
+			require.NoError(t, err)
+			require.Len(t, result.Scenarios, 2)
+			for _, sc := range result.Scenarios {
+				require.Equal(t, "completed", sc.Status)
+				require.EqualValues(t, 6, sc.QueriesTotal)
+				require.EqualValues(t, 6, sc.RowsAffectedTotal)
 			}
 		})
 	}

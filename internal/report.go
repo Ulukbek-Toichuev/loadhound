@@ -11,8 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
-	"time"
 
 	"github.com/fatih/color"
 )
@@ -54,19 +52,52 @@ func (v latency) String() string {
 	return string(v)
 }
 
-func GenerateReport(cfg *RunConfig, scenariosMetrics []*Metric) error {
-	if cfg.OutputConfig == nil || cfg.OutputConfig.ReportConfig == nil {
+// The file format is a projection of the result. Keep configuration inputs
+// such as DSNs and SQL out of the document by construction.
+type reportDocument struct {
+	DB struct {
+		Driver   string       `json:"driver"`
+		ConnPool *ConnPoolCfg `json:"conn_pool"`
+	} `json:"db"`
+	Workflow struct {
+		Scenarios []scenarioReport `json:"scenarios"`
+	} `json:"workflow"`
+	Output *OutputConfig `json:"output"`
+}
+
+type scenarioReport struct {
+	Duration   string `json:"duration"`
+	Pacing     string `json:"pacing"`
+	RampUp     string `json:"ramp_up"`
+	Name       string `json:"name"`
+	Iterations int    `json:"iterations"`
+	Threads    int    `json:"threads"`
+	Statement  struct {
+		Name        string `json:"name"`
+		PathToQuery string `json:"path_to_query"`
+		Args        string `json:"args"`
+	} `json:"statement"`
+	Report Report `json:"report"`
+}
+
+// GenerateReport renders a completed or partial run to the requested destinations.
+// A setup failure has no result and should not create an empty report.
+func GenerateReport(result *RunResult, output *OutputConfig) error {
+	if result == nil || output == nil || output.ReportConfig == nil {
 		return nil
 	}
-	calculateReports(cfg, scenariosMetrics)
-	reportCfg := cfg.OutputConfig.ReportConfig
+	reportCfg := output.ReportConfig
+	if !reportCfg.ToConsole && !reportCfg.ToFile {
+		return nil
+	}
+	doc := newReportDocument(result, output)
 	if reportCfg.ToConsole {
-		printColorReport(cfg)
+		printColorReport(doc.Workflow.Scenarios)
 	}
 	if !reportCfg.ToFile {
 		return nil
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -78,56 +109,59 @@ func GenerateReport(cfg *RunConfig, scenariosMetrics []*Metric) error {
 	return errors.Join(err, f.Close())
 }
 
-func calculateReports(cfg *RunConfig, scenariosMetrics []*Metric) {
-	for idx, sc := range scenariosMetrics {
-		report := &Report{
-			Duration:          sc.StopTime.Sub(sc.StartTime).String(),
-			ThreadsTotal:      sc.ThreadsTotal,
-			IterationsTotal:   sc.IterationsTotal,
-			QueriesTotal:      sc.QueriesTotal,
-			QPS:               fmt.Sprintf("%.2f", sc.GetQPS()),
-			SuccessRate:       fmt.Sprintf("%.2f%%", sc.GetSuccessRate()),
-			FailedRate:        fmt.Sprintf("%.2f%%", sc.GetFailedRate()),
-			RowsAffectedTotal: sc.RowsAffected,
-			ErrCount:          sc.ErrorsTotal,
-			TopErrors:         getTopErrors(sc.ErrMap),
-			TopErrorCounts:    make(map[string]int64),
-		}
-		switch {
-		case sc.Canceled:
-			report.Status = "canceled"
-		case sc.QueriesTotal == 0:
-			report.Status = "empty"
-		case sc.ErrorsTotal == sc.QueriesTotal:
-			report.Status = "failed"
-		case sc.ErrorsTotal > 0:
-			report.Status = "completed_with_errors"
-		default:
-			report.Status = "completed"
-		}
-		for _, msg := range report.TopErrors {
-			report.TopErrorCounts[msg] = sc.ErrMap[msg]
-		}
-		if sc.Td.Count() > 0 {
-			report.RespMin = latency(sc.MinResponse.String())
-			report.RespMax = latency(sc.MaxResponse.String())
-			report.P50 = latency(time.Duration(sc.Td.Quantile(.50)).String())
-			report.P90 = latency(time.Duration(sc.Td.Quantile(.90)).String())
-			report.P95 = latency(time.Duration(sc.Td.Quantile(.95)).String())
-		}
-		cfg.WorkflowConfig.Scenarios[idx].Report = report
+func newReportDocument(result *RunResult, output *OutputConfig) reportDocument {
+	doc := reportDocument{Output: output}
+	doc.DB.Driver = result.Driver
+	doc.DB.ConnPool = result.ConnPool
+	doc.Workflow.Scenarios = make([]scenarioReport, len(result.Scenarios))
+	for i, sc := range result.Scenarios {
+		row := &doc.Workflow.Scenarios[i]
+		row.Name = sc.Name
+		row.Iterations = sc.settings.iterations
+		row.Duration = sc.settings.duration.String()
+		row.Threads = sc.settings.threads
+		row.Pacing = sc.settings.pacing.String()
+		row.RampUp = sc.settings.rampUp.String()
+		row.Statement.Name = sc.settings.statementName
+		row.Statement.PathToQuery = sc.settings.pathToQuery
+		row.Statement.Args = sc.settings.args
+		row.Report = formatReport(sc)
 	}
+	return doc
 }
 
-func printColorReport(cfg *RunConfig) {
-	scenariosCfg := cfg.WorkflowConfig.Scenarios
+func formatReport(sc ScenarioResult) Report {
+	report := Report{
+		Status:            sc.Status,
+		Duration:          sc.Elapsed.String(),
+		ThreadsTotal:      sc.ThreadsTotal,
+		IterationsTotal:   sc.IterationsTotal,
+		QueriesTotal:      sc.QueriesTotal,
+		QPS:               fmt.Sprintf("%.2f", sc.QPS),
+		SuccessRate:       fmt.Sprintf("%.2f%%", sc.SuccessRate),
+		FailedRate:        fmt.Sprintf("%.2f%%", sc.FailedRate),
+		RowsAffectedTotal: sc.RowsAffectedTotal,
+		ErrCount:          sc.ErrCount,
+		TopErrors:         sc.TopErrors,
+		TopErrorCounts:    sc.TopErrorCounts,
+	}
+	if sample := sc.Latency; sample != nil {
+		report.RespMin = latency(sample.Min.String())
+		report.RespMax = latency(sample.Max.String())
+		report.P50 = latency(sample.P50.String())
+		report.P90 = latency(sample.P90.String())
+		report.P95 = latency(sample.P95.String())
+	}
+	return report
+}
 
+func printColorReport(scenarios []scenarioReport) {
 	bold := color.New(color.Bold).SprintFunc()
 	green := color.New(color.FgGreen).SprintFunc()
 	cyan := color.New(color.FgCyan).SprintFunc()
 
 	fmt.Print(bold("\n========== LoadHound Report ==========\n"))
-	for _, sc := range scenariosCfg {
+	for _, sc := range scenarios {
 		report := sc.Report
 		fmt.Println()
 		fmt.Println(bold(fmt.Sprintf("Name: %s", sc.Name)))
@@ -168,40 +202,4 @@ func printColorReport(cfg *RunConfig) {
 			}
 		}
 	}
-}
-
-type errKV struct {
-	key   string
-	value int64
-}
-
-// Get top 5 errors by count
-func getTopErrors(errMap map[string]int64) []string {
-	const maxErrLen = 5
-
-	// Mapping to slice for sorting
-	errKVs := make([]errKV, 0, len(errMap))
-	for k, v := range errMap {
-		errKVs = append(errKVs, errKV{k, v})
-	}
-
-	// Sorting by desc
-	sort.Slice(errKVs, func(i, j int) bool {
-		if errKVs[i].value == errKVs[j].value {
-			return errKVs[i].key < errKVs[j].key
-		}
-		return errKVs[i].value > errKVs[j].value
-	})
-
-	n := len(errKVs)
-	if n > maxErrLen {
-		n = maxErrLen
-	}
-
-	errSlice := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		errSlice = append(errSlice, errKVs[i].key)
-	}
-
-	return errSlice
 }

@@ -43,7 +43,9 @@ func TestReportAndLogFiles(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, zerolog.InfoLevel, logger.GetLevel())
 		logger.Debug().Msg("hidden debug")
-		err = NewWorkflow(cfg, &logger.Logger).Run(context.Background())
+		result, err := NewWorkflow(cfg, &logger.Logger).Run(context.Background())
+		require.NoError(t, err)
+		err = GenerateReport(result, cfg.OutputConfig)
 		require.NoError(t, logger.Close())
 		require.NoError(t, err)
 	}
