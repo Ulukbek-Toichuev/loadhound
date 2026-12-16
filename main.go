@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -21,59 +22,60 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const version string = "v0.2.0"
-
-var (
-	runFlag     = flag.String("run", "", "Path to *.toml file with test configuration")
-	versionFlag = flag.Bool("version", false, "Get LoadHound current version")
-	signals     = []os.Signal{os.Interrupt, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT}
-)
+const version = "v0.2.1"
 
 func main() {
-	globalCtx, globalStop := signal.NotifyContext(context.Background(), signals...)
-	defer globalStop()
-
-	flag.Usage = usage
-	flag.Parse()
-
-	if len(os.Args) == 1 {
-		flag.Usage()
-		return
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
+}
 
+func run(args []string) (runErr error) {
+	flags := flag.NewFlagSet("loadhound", flag.ContinueOnError)
+	flags.Usage = usage
+	runFlag := flags.String("run", "", "Path to *.toml file with test configuration")
+	versionFlag := flags.Bool("version", false, "Get LoadHound current version")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if len(args) == 0 {
+		usage()
+		return nil
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
 	if *versionFlag {
-		fmt.Printf("%s\n", version)
-		return
+		fmt.Println(version)
+		return nil
 	}
+	globalCtx, globalStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT)
+	defer globalStop()
 
 	// Get configuration from file
 	cfg, err := internal.GetConfig(*runFlag)
 	if err != nil {
-		fatal(err)
+		return err
 	}
 
 	// Get logger instance
 	logger, err := internal.GetLogger(cfg.OutputConfig)
 	if err != nil {
-		fatal(err)
+		return err
 	}
 
-	// Print welcome message
-	printWelcome(logger, len(cfg.WorkflowConfig.Scenarios))
-
-	// Get workflow instance
-	workflow := internal.NewWorkflow(cfg, logger)
-
-	// Run workflow
+	defer func() { runErr = errors.Join(runErr, logger.Close()) }()
+	printWelcome(&logger.Logger, *runFlag, len(cfg.WorkflowConfig.Scenarios))
+	workflow := internal.NewWorkflow(cfg, &logger.Logger)
 	if err := workflow.Run(globalCtx); err != nil {
-		logger.Error().Err(err).Msg("Get error from workflow")
-		fatal(err)
+		logger.Error().Err(err).Msg("Test ended with errors")
+		return err
 	}
-}
-
-func fatal(err error) {
-	fmt.Fprintln(os.Stderr, err)
-	os.Exit(1)
+	return nil
 }
 
 func usage() {
@@ -85,10 +87,10 @@ func usage() {
 	fmt.Println(usage)
 }
 
-func printWelcome(logger *zerolog.Logger, sc int) {
+func printWelcome(logger *zerolog.Logger, path string, sc int) {
 	printBanner()
 	logger.Info().Msg("LoadHound started")
-	logger.Debug().Str("config_file", *runFlag).Int("scenarios_count", sc).Msg("Configuration loaded")
+	logger.Debug().Str("config_file", path).Int("scenarios_count", sc).Msg("Configuration loaded")
 }
 
 func printBanner() {

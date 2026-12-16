@@ -35,7 +35,7 @@ func (m *MockStatementExecutor) Fn(ctx context.Context) *QueryResult {
 
 // Tests for Thread (thread.go)
 func TestNewThread(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	metric, err := NewMetric()
 	require.NoError(t, err)
 
@@ -54,85 +54,47 @@ func TestNewThread(t *testing.T) {
 }
 
 func TestThread_RunOnDur(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
-	metric, err := NewMetric()
-	require.NoError(t, err)
-
-	t.Run("should run until context cancellation", func(t *testing.T) {
-		executionCount := 0
-		executor := &StatementExecutor{
-			Query:  "SELECT 1",
-			Pacing: 0,
-			Fn: func(ctx context.Context) *QueryResult {
-				executionCount++
-				return &QueryResult{
-					RowsAffected: 1,
-					ResponseTime: time.Millisecond,
-					Err:          nil,
+	for _, tc := range []struct {
+		name    string
+		failure error
+	}{{"success", nil}, {"error", assert.AnError}} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := zerolog.Nop()
+			metric, err := NewMetric()
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			attempts := 0
+			executor := &StatementExecutor{Fn: func(context.Context) *QueryResult {
+				attempts++
+				if attempts == 3 {
+					cancel()
 				}
-			},
-		}
-
-		thread := NewThread(1, metric, executor, &logger)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		startTime := time.Now()
-		thread.RunOnDur(ctx, &wg)
-		duration := time.Since(startTime)
-
-		// Should have run for approximately the timeout duration
-		assert.True(t, duration >= 50*time.Millisecond)
-		assert.Less(t, duration, 100*time.Millisecond)
-
-		// Should have executed multiple times
-		assert.Greater(t, executionCount, 0)
-		assert.Greater(t, metric.IterationsTotal, int64(0))
-		assert.Greater(t, metric.QueriesTotal, int64(0))
-
-		// Timing should be set
-		assert.False(t, metric.StartTime.IsZero())
-		assert.False(t, metric.StopTime.IsZero())
-	})
-
-	t.Run("should handle query errors", func(t *testing.T) {
-		metric, err := NewMetric()
-		require.NoError(t, err)
-
-		executor := &StatementExecutor{
-			Query:  "INVALID SQL",
-			Pacing: 0,
-			Fn: func(ctx context.Context) *QueryResult {
-				return &QueryResult{
-					RowsAffected: 0,
-					ResponseTime: time.Millisecond,
-					Err:          assert.AnError,
-				}
-			},
-		}
-
-		thread := NewThread(1, metric, executor, &logger)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
-
-		var wg sync.WaitGroup
-		wg.Add(1)
-
-		thread.RunOnDur(ctx, &wg)
-
-		// Should have recorded errors
-		assert.Greater(t, metric.ErrorsTotal, int64(0))
-		assert.Greater(t, metric.ErrMap[assert.AnError.Error()], int64(0))
-	})
+				return &QueryResult{ResponseTime: time.Millisecond, Err: tc.failure}
+			}}
+			var wg sync.WaitGroup
+			wg.Add(1)
+			thread := NewThread(1, metric, executor, &logger)
+			go thread.RunOnDur(ctx, &wg)
+			wg.Wait()
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.Equal(t, 3, attempts)
+			require.EqualValues(t, 3, metric.QueriesTotal)
+			require.EqualValues(t, 3, metric.IterationsTotal)
+			require.False(t, metric.StartTime.IsZero())
+			require.False(t, metric.StopTime.Before(metric.StartTime))
+			if tc.failure != nil {
+				require.EqualValues(t, 3, metric.ErrorsTotal)
+				require.EqualValues(t, 3, metric.ErrMap[tc.failure.Error()])
+			} else {
+				require.Zero(t, metric.ErrorsTotal)
+			}
+		})
+	}
 }
 
 func TestThread_RunOnIter(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 
 	t.Run("should complete all iterations", func(t *testing.T) {
 		metric, err := NewMetric()
@@ -238,11 +200,11 @@ func TestThread_RunOnIter(t *testing.T) {
 }
 
 func TestThread_exec(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	metric, err := NewMetric()
 	require.NoError(t, err)
 
-	t.Run("should execute query and handle pacing", func(t *testing.T) {
+	t.Run("should record a single query", func(t *testing.T) {
 		executed := false
 		executor := &StatementExecutor{
 			Query:  "SELECT 1",
@@ -259,16 +221,10 @@ func TestThread_exec(t *testing.T) {
 
 		thread := NewThread(1, metric, executor, &logger)
 
-		start := time.Now()
 		thread.exec(context.Background())
-		elapsed := time.Since(start)
 
 		// Should have executed the query
 		assert.True(t, executed)
-
-		// Should have respected pacing
-		assert.True(t, elapsed >= 20*time.Millisecond)
-		assert.Less(t, elapsed, 30*time.Millisecond)
 
 		// Should have recorded metrics
 		assert.Equal(t, int64(1), metric.QueriesTotal)
@@ -304,7 +260,7 @@ func TestThread_exec(t *testing.T) {
 
 // Tests for Scenarios
 func TestNewScenarioDur(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	cfg := &ScenarioConfig{
 		Duration: 10 * time.Second,
 		Threads:  2,
@@ -324,7 +280,7 @@ func TestNewScenarioDur(t *testing.T) {
 }
 
 func TestScenarioDur_Run_WithoutRampUp(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	cfg := &ScenarioConfig{
 		Duration: 50 * time.Millisecond,
 		Threads:  2,
@@ -370,7 +326,7 @@ func TestScenarioDur_Run_WithoutRampUp(t *testing.T) {
 }
 
 func TestScenarioDur_Run_WithRampUp(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	cfg := &ScenarioConfig{
 		Duration: 60 * time.Millisecond,
 		Threads:  3,
@@ -414,7 +370,7 @@ func TestScenarioDur_Run_WithRampUp(t *testing.T) {
 }
 
 func TestScenarioIter_Run_WithoutRampUp(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	cfg := &ScenarioConfig{
 		Iterations: 5,
 		Threads:    2,
@@ -454,7 +410,7 @@ func TestScenarioIter_Run_WithoutRampUp(t *testing.T) {
 }
 
 func TestScenarioIter_Run_WithRampUp(t *testing.T) {
-	logger := zerolog.New(zerolog.NewTestWriter(t))
+	logger := zerolog.Nop()
 	cfg := &ScenarioConfig{
 		Iterations: 3,
 		Threads:    2,

@@ -368,13 +368,14 @@ func TestGetTimestampNow(t *testing.T) {
 	result := GetTimestampNow()
 	assert.NotEmpty(t, result)
 
-	// Should be in format "2006-01-02 15:04:05.999999"
+	// Should be in format "2006-01-02 15:04:05.000000"
 	assert.Contains(t, result, " ")
 	assert.Contains(t, result, ":")
 	assert.Contains(t, result, ".")
+	assert.Len(t, result, len("2006-01-02 15:04:05.000000"))
 
 	// Test that it can be parsed back
-	_, err := time.Parse("2006-01-02 15:04:05.999999", result)
+	_, err := time.Parse("2006-01-02 15:04:05.000000", result)
 	assert.NoError(t, err)
 
 	// Test that consecutive calls produce different timestamps

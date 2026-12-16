@@ -41,3 +41,49 @@ jobs:
           profile: cover.out
           git-token: ${{ github.ref_name == 'main' && secrets.GITHUB_TOKEN || '' }}
           git-branch: badges
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+
+  databases:
+    runs-on: ubuntu-latest
+    # Use the public mirror of the official images on hosted runners.
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_PASSWORD: integration
+          POSTGRES_DB: loadhound
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d loadhound"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      mysql:
+        image: mirror.gcr.io/library/mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: integration
+          MYSQL_DATABASE: loadhound
+          MYSQL_USER: loadhound
+          MYSQL_PASSWORD: integration
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uloadhound -pintegration"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test the SQL drivers
+        env:
+          LOADHOUND_TEST_POSTGRES_DSN: postgres://postgres:integration@127.0.0.1:5432/loadhound?sslmode=disable
+          LOADHOUND_TEST_MYSQL_DSN: loadhound:integration@tcp(127.0.0.1:3306)/loadhound
+        run: go test -race -count=1 -v -run '^TestDatabaseIntegration$' ./internal

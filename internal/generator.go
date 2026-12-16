@@ -189,7 +189,7 @@ func RandStringInRange(min, max int) string {
 }
 
 func GetTimestampNow() string {
-	return time.Now().Format("2006-01-02 15:04:05.999999")
+	return time.Now().Format("2006-01-02 15:04:05.000000")
 }
 
 func validateIntArgs(arg1, arg2 int) error {

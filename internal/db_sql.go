@@ -11,8 +11,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -27,13 +25,21 @@ type SQLClient struct {
 func NewSQLClient(ctx context.Context, dbCfg *DbConfig) (*SQLClient, error) {
 	db, err := sql.Open(dbCfg.Driver, dbCfg.Dsn)
 	if err != nil {
-		return nil, err
+		return nil, connectionError(err, dbCfg.Dsn)
 	}
 	setConnPoolParams(dbCfg.ConnPoolCfg, db)
 	if err := db.PingContext(ctx); err != nil {
-		return nil, err
+		return nil, errors.Join(connectionError(err, dbCfg.Dsn), db.Close())
 	}
 	return &SQLClient{DB: db}, nil
+}
+
+// Some drivers include the input string when reporting a malformed DSN.
+func connectionError(err error, dsn string) error {
+	if dsn != "" && strings.Contains(err.Error(), dsn) {
+		return errors.New(strings.ReplaceAll(err.Error(), dsn, "[redacted]"))
+	}
+	return err
 }
 
 func (sa *SQLClient) Close() error {
@@ -41,8 +47,7 @@ func (sa *SQLClient) Close() error {
 }
 
 type PreparedStatement struct {
-	stmt   *sql.Stmt
-	client *SQLClient
+	stmt *sql.Stmt
 }
 
 func (sa *SQLClient) Prepare(ctx context.Context, query string) (*PreparedStatement, error) {
@@ -50,10 +55,7 @@ func (sa *SQLClient) Prepare(ctx context.Context, query string) (*PreparedStatem
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedStatement{
-		stmt:   stmt,
-		client: sa,
-	}, nil
+	return &PreparedStatement{stmt: stmt}, nil
 }
 
 func (ps *PreparedStatement) Close() error {
@@ -67,7 +69,7 @@ func setConnPoolParams(cfg *ConnPoolCfg, db *sql.DB) {
 	if cfg.MaxOpenConnections > 0 {
 		db.SetMaxOpenConns(cfg.MaxOpenConnections)
 	}
-	if cfg.MaxIdleConnections > 0 {
+	if cfg.MaxIdleConnections > 0 || cfg.maxIdleSet {
 		db.SetMaxIdleConns(cfg.MaxIdleConnections)
 	}
 	if cfg.ConnMaxLifeTime > 0 {
@@ -87,118 +89,57 @@ type QueryResult struct {
 }
 
 func (sa *SQLClient) ExecContext(ctx context.Context, query string) *QueryResult {
-	startTime := time.Now()
+	start := time.Now()
 	result, err := sa.DB.ExecContext(ctx, query)
-
-	queryResult := &QueryResult{Query: query, ResponseTime: time.Since(startTime)}
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	r, err := result.RowsAffected()
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	queryResult.RowsAffected = r
-	return queryResult
+	return execResult(start, query, nil, result, err)
 }
 
 func (sa *SQLClient) QueryContext(ctx context.Context, query string) *QueryResult {
-	startTime := time.Now()
+	start := time.Now()
 	rows, err := sa.DB.QueryContext(ctx, query)
-
-	queryResult := &QueryResult{Query: query, ResponseTime: time.Since(startTime)}
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	r, err := countRows(rows)
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	queryResult.RowsAffected = r
-	return queryResult
+	return rowsResult(start, query, nil, rows, err)
 }
 
 func (sa *PreparedStatement) StmtExecContext(ctx context.Context, query string, args ...any) *QueryResult {
-	startTime := time.Now()
+	start := time.Now()
 	result, err := sa.stmt.ExecContext(ctx, args...)
-
-	queryResult := &QueryResult{Query: query, Args: args, ResponseTime: time.Since(startTime)}
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	r, err := result.RowsAffected()
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
-	}
-	queryResult.RowsAffected = r
-	return queryResult
+	return execResult(start, query, args, result, err)
 }
 
 func (sa *PreparedStatement) StmtQueryContext(ctx context.Context, query string, args ...any) *QueryResult {
-	startTime := time.Now()
+	start := time.Now()
 	rows, err := sa.stmt.QueryContext(ctx, args...)
+	return rowsResult(start, query, args, rows, err)
+}
 
-	queryResult := &QueryResult{Query: query, Args: args, ResponseTime: time.Since(startTime)}
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
+func execResult(start time.Time, query string, args []any, result sql.Result, err error) *QueryResult {
+	var count int64
+	if err == nil {
+		count, err = result.RowsAffected()
 	}
-	r, err := countRows(rows)
-	if err != nil {
-		queryResult.Err = err
-		return queryResult
+	return &QueryResult{Query: query, Args: args, RowsAffected: count, Err: err, ResponseTime: time.Since(start)}
+}
+
+// A driver may fetch rows lazily. Include reading, late errors and cleanup in the sample.
+func rowsResult(start time.Time, query string, args []any, rows *sql.Rows, err error) *QueryResult {
+	var count int64
+	if err == nil {
+		count, err = countRows(rows)
 	}
-	queryResult.RowsAffected = r
-	return queryResult
+	return &QueryResult{Query: query, Args: args, RowsAffected: count, Err: err, ResponseTime: time.Since(start)}
 }
 
 func countRows(rows *sql.Rows) (int64, error) {
 	if rows == nil {
 		return 0, errors.New("rows is nil")
 	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-		}
-	}()
 	var count int64
 	for rows.Next() {
 		count++
 	}
-	if err := rows.Err(); err != nil {
-		return count, err
+	err := rows.Err()
+	if closeErr := rows.Close(); err == nil {
+		err = closeErr
 	}
-	return count, nil
-}
-
-func DetectQueryType(query string) string {
-	trimmed := strings.TrimSpace(query)
-	lower := strings.ToLower(trimmed)
-	fields := strings.Fields(lower)
-
-	if len(fields) == 0 {
-		return "unknown"
-	}
-
-	switch fields[0] {
-	case "select", "show", "describe", "explain":
-		return "query"
-	case "insert", "update", "delete", "create", "drop", "alter", "truncate":
-		return "exec"
-	case "with":
-		if strings.Contains(lower, "select") {
-			return "query"
-		}
-		return "exec"
-	case "call", "do":
-		return "exec"
-	default:
-		return "unknown"
-	}
+	return count, err
 }

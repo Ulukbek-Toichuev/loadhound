@@ -33,69 +33,40 @@ func NewThread(id int, metric *Metric, statementExecutor *StatementExecutor, log
 }
 
 func (t *Thread) RunOnDur(ctx context.Context, wg *sync.WaitGroup) {
-	defer func() {
-		wg.Done()
-		t.Metric.SetStopTime(time.Now())
-	}()
-
-	startTime := time.Now()
-	t.Metric.SetStartTime(startTime)
-	t.logger.Debug().Time("start_time", startTime).Msg("Thread started (duration-based)")
-
-	executionCount := 0
-	for {
-		select {
-		case <-ctx.Done():
-			t.logger.Debug().Int("executions_completed", executionCount).Msg("Thread stopped due to context cancellation")
-			return
-		default:
-		}
-		t.exec(ctx)
-		executionCount++
-		t.Metric.AddIter()
-
-		if executionCount%100 == 0 {
-			t.logger.Debug().Int("executions_completed", executionCount).Msg("Thread execution progress")
-		}
-	}
+	t.run(ctx, wg, -1)
 }
 
 func (t *Thread) RunOnIter(ctx context.Context, wg *sync.WaitGroup, iterations int) {
-	defer func() {
-		wg.Done()
-		t.Metric.SetStopTime(time.Now())
-	}()
+	t.run(ctx, wg, iterations)
+}
 
-	startTime := time.Now()
-	t.Metric.SetStartTime(startTime)
-	t.logger.Debug().Time("start_time", startTime).Int("total_iterations", iterations).Msg("Thread started (iteration-based)")
-
-	for iter := 0; iter < iterations; iter++ {
-		select {
-		case <-ctx.Done():
-			t.logger.Debug().Int("completed_iterations", iter).Int("total_iterations", iterations).Msg("Thread stopped due to context cancellation")
-			return
-		default:
-		}
+// A negative limit runs until the scenario deadline. Pace only between attempts.
+func (t *Thread) run(ctx context.Context, wg *sync.WaitGroup, limit int) {
+	defer wg.Done()
+	defer func() { t.Metric.SetStopTime(time.Now()) }()
+	t.Metric.AddThread()
+	t.Metric.SetStartTime(time.Now())
+	t.logger.Debug().Msg("Thread started")
+	for i := 0; (limit < 0 || i < limit) && ctx.Err() == nil; i++ {
+		start := time.Now()
 		t.exec(ctx)
 		t.Metric.AddIter()
-
-		if iterations >= 10 && (iter+1)%(iterations/10) == 0 {
-			t.logger.Debug().Int("completed_iterations", iter+1).Int("total_iterations", iterations).Float64("progress_percent", float64(iter+1)/float64(iterations)*100).Msg("Thread iteration progress")
+		if i+1 == limit || !EvaluatePacing(ctx, start, t.statementExecutor.Pacing) {
+			break
 		}
 	}
-	t.logger.Debug().Int("completed_iterations", iterations).Msg("Thread completed all iterations")
+	t.logger.Debug().Int64("iterations", t.Metric.IterationsTotal).Msg("Thread stopped")
 }
 
 func (t *Thread) exec(ctx context.Context) {
-	start := time.Now()
-	queryResult := t.statementExecutor.Fn(ctx)
-	if err := t.Metric.SubmitQueryResult(queryResult); err != nil {
-		t.logger.Error().Err(queryResult.Err).Str("duration", queryResult.ResponseTime.String()).Str("query", t.statementExecutor.Query).Msg("Query execution failed")
+	result := t.statementExecutor.Fn(ctx)
+	if err := t.Metric.SubmitQueryResult(result); err != nil {
+		t.logger.Error().Err(err).Msg("Recording query result failed")
+		return
 	}
-	if queryResult.Err != nil {
-		t.logger.Error().Err(queryResult.Err).Str("duration", queryResult.ResponseTime.String()).Str("query", t.statementExecutor.Query).Msg("Query execution failed")
+	if result.Err != nil {
+		t.logger.Error().Err(result.Err).Str("duration", result.ResponseTime.String()).Msg("Query execution failed")
+		return
 	}
-	t.logger.Trace().Str("duration", queryResult.ResponseTime.String()).Msg("Query executed successfully")
-	EvaluatePacing(start, t.statementExecutor.Pacing)
+	t.logger.Trace().Str("duration", result.ResponseTime.String()).Msg("Query executed successfully")
 }

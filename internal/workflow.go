@@ -17,8 +17,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const rampUpMin time.Duration = 10 * time.Millisecond
-
 type Scenario interface {
 	Run(ctx context.Context) error
 }
@@ -37,63 +35,79 @@ func NewWorkflow(cfg *RunConfig, logger *zerolog.Logger) *Workflow {
 }
 
 // Run all scenarios in parallel and collect their metrics
-func (w *Workflow) Run(ctx context.Context) error {
-	// Get SQL-client instance
-	client, err := w.getSQLClient(ctx)
+func (w *Workflow) Run(ctx context.Context) (runErr error) {
+	client, err := NewSQLClient(ctx, w.cfg.DbConfig)
 	if err != nil {
 		return fmt.Errorf("failed to get sql-client: %w", err)
 	}
-	defer func() {
-		if err := client.Close(); err != nil {
-			w.logger.Fatal().Err(err).Msg("failed to close sql-client")
-		}
-	}()
+	defer func() { runErr = errors.Join(runErr, client.Close()) }()
+	w.logger.Info().Str("driver", w.cfg.DbConfig.Driver).Msg("Database connection established")
 
 	cfgs := w.cfg.WorkflowConfig.Scenarios
-	w.logger.Info().Int("scenarios_count", len(cfgs)).Msg("Initializing scenarios")
-	scenarios, scMetrics, closers, err := initScenarios(ctx, w.logger, cfgs, client)
+	scenarios, metrics, closers, err := initScenarios(ctx, w.logger, cfgs, client)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		for _, close := range closers {
-			if err := close(); err != nil {
-				w.logger.Fatal().Err(err).Msg("Failed to close prepared statement")
-			}
-		}
-	}()
+	defer func() { runErr = errors.Join(runErr, closeStatements(closers)) }()
 
-	g, ctx := errgroup.WithContext(ctx)
-	startAt := time.Now()
+	g, runCtx := errgroup.WithContext(ctx)
+	start := time.Now()
 	for _, sc := range scenarios {
-		g.Go(func() error {
-			return sc.Run(ctx)
-		})
+		g.Go(func() error { return sc.Run(runCtx) })
 	}
-	if err := g.Wait(); err != nil {
-		return fmt.Errorf("one or more scenarios failed: %w", err)
+	// Wait for all workers before reporting or releasing the shared pool.
+	runErr = g.Wait()
+	var queries, failed int64
+	for i, m := range metrics {
+		queries += m.QueriesTotal
+		failed += m.ErrorsTotal
+		if m.Canceled {
+			continue
+		}
+		switch {
+		case m.QueriesTotal == 0:
+			runErr = errors.Join(runErr, fmt.Errorf("scenario %d (%s): no queries executed", i+1, cfgs[i].Name))
+		case m.ErrorsTotal == m.QueriesTotal:
+			runErr = errors.Join(runErr, fmt.Errorf("scenario %d (%s): all %d queries failed", i+1, cfgs[i].Name, m.QueriesTotal))
+		}
 	}
-
-	w.logger.Info().Str("total_duration", time.Since(startAt).String()).Msg("All scenarios completed successfully")
-	return GenerateReport(w.cfg, scMetrics)
+	level := zerolog.InfoLevel
+	if failed > 0 || runErr != nil {
+		level = zerolog.WarnLevel
+	}
+	w.logger.WithLevel(level).Int64("queries", queries).Int64("errors", failed).Str("total_duration", time.Since(start).String()).Msg("Scenario execution finished")
+	return errors.Join(runErr, GenerateReport(w.cfg, metrics))
 }
 
-func initScenarios(ctx context.Context, logger *zerolog.Logger, cfgs []*ScenarioConfig, client *SQLClient) ([]Scenario, []*Metric, []func() error, error) {
-	closers := make([]func() error, 0)
-	sharedId := NewSharedId()
+func closeStatements(closers []func() error) error {
+	var err error
+	for _, closeStmt := range closers {
+		err = errors.Join(err, closeStmt())
+	}
+	return err
+}
 
-	scenarios := make([]Scenario, 0)
-	scenariosMetrics := make([]*Metric, 0)
+func initScenarios(ctx context.Context, logger *zerolog.Logger, cfgs []*ScenarioConfig, client *SQLClient) (runs []Scenario, metrics []*Metric, cleanup []func() error, initErr error) {
+	closers := make([]func() error, 0, len(cfgs))
+	defer func() {
+		if initErr != nil {
+			initErr = errors.Join(initErr, closeStatements(closers))
+		}
+	}()
+	sharedId := NewSharedId()
 
 	logger.Info().Int("scenarios_count", len(cfgs)).Msg("Initializing scenarios")
 	for idx, cfg := range cfgs {
+		if err := validateExecution(cfg); err != nil {
+			return nil, nil, nil, fmt.Errorf("invalid scenario %d: %w", idx+1, err)
+		}
 		// Init new logger for scenario from base logger
 		scLogger := logger.With().Str("scenario_name", cfg.Name).Int("scenario_id", idx).Logger()
 
 		// Get statement for each scenario
 		statementExecutor, err := NewStatementExecutor(ctx, cfg.Pacing, cfg.StatementConfig, client)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create statement executor: %w", err)
+			return nil, nil, nil, fmt.Errorf("scenario %d (%s): failed to create statement executor: %w", idx+1, cfg.Name, err)
 		}
 		closers = append(closers, statementExecutor.Close)
 
@@ -101,9 +115,6 @@ func initScenarios(ctx context.Context, logger *zerolog.Logger, cfgs []*Scenario
 		pth, err := InitThreads(cfg.Threads, sharedId, statementExecutor, &scLogger)
 		if err != nil {
 			return nil, nil, nil, err
-		}
-		if pth == nil {
-			return nil, nil, nil, errors.New("failed to init threads")
 		}
 
 		scLogger.Debug().Int("threads_initialized", len(pth)).Str("pacing", cfg.Pacing.String()).Msg("Threads initialized successfully")
@@ -117,40 +128,14 @@ func initScenarios(ctx context.Context, logger *zerolog.Logger, cfgs []*Scenario
 		var sc Scenario
 		if cfg.Duration > 0 {
 			sc = NewScenarioDur(&scLogger, cfg, pth, m)
-		}
-		if cfg.Iterations > 0 {
+		} else {
 			sc = NewScenarioIter(&scLogger, cfg, pth, m)
 		}
 
-		scenarios = append(scenarios, sc)
-		scenariosMetrics = append(scenariosMetrics, m)
+		runs = append(runs, sc)
+		metrics = append(metrics, m)
 	}
-	return scenarios, scenariosMetrics, closers, nil
-}
-
-func (w *Workflow) getSQLClient(ctx context.Context) (*SQLClient, error) {
-	client, err := NewSQLClient(ctx, w.cfg.DbConfig)
-	if err != nil {
-		return nil, err
-	}
-	w.logger.Info().Str("driver", w.cfg.DbConfig.Driver).Str("dsn", w.cfg.DbConfig.Dsn).Msg("Database connection established")
-	return client, nil
-}
-
-func calculateRampUpInterval(rampUp time.Duration, threads int) time.Duration {
-	if threads <= 1 {
-		return rampUp
-	}
-	// Calculate proper interval for full ramp-up span
-	intervalNanos := rampUp / time.Duration(threads)
-	interval := time.Duration(intervalNanos)
-
-	// Apply minimum interval protection only
-	if interval < rampUpMin {
-		// Log warning that ramp-up will take longer than requested
-		interval = rampUpMin
-	}
-	return interval
+	return runs, metrics, closers, nil
 }
 
 type StatementExecutor struct {
@@ -184,63 +169,31 @@ func NewStatementExecutor(ctx context.Context, pacing time.Duration, cfg *Statem
 type ExecFunc func(ctx context.Context) *QueryResult
 
 func NewExecFunc(ctx context.Context, client *SQLClient, query, args string) (ExecFunc, *PreparedStatement, error) {
-	// If query is parametrizied
-	// Create prepared statement
-	// Get built-in functions
-	if args != "" {
-		generators, err := GetGenerators(args)
-		if err != nil {
-			return nil, nil, err
-		}
-		stmt, err := client.Prepare(ctx, query)
-		if err != nil {
-			return nil, nil, err
-		}
-		execFunc, err := getStmtFunc(stmt, query, generators)
-		if err != nil {
-			return nil, nil, err
-		}
-		return execFunc, stmt, nil
+	kind := DetectQueryType(query)
+	if kind == "unknown" {
+		return nil, nil, errors.New("unknown query type")
 	}
-	execFunc, err := getExecFunc(client, query)
+	if args == "" {
+		if kind == "exec" {
+			return func(ctx context.Context) *QueryResult { return client.ExecContext(ctx, query) }, nil, nil
+		}
+		return func(ctx context.Context) *QueryResult { return client.QueryContext(ctx, query) }, nil, nil
+	}
+	generators, err := GetGenerators(args)
 	if err != nil {
 		return nil, nil, err
 	}
-	return execFunc, nil, nil
-}
-
-// If SQL query is parametrizied, return statement function
-func getStmtFunc(s *PreparedStatement, query string, generators []GeneratorFunc) (ExecFunc, error) {
-	queryType := DetectQueryType(query)
-	if queryType == "exec" {
-		return func(ctx context.Context) *QueryResult {
-			args := getArgs(generators)
-			return s.StmtExecContext(ctx, query, args...)
-		}, nil
+	stmt, err := client.Prepare(ctx, query)
+	if err != nil {
+		return nil, nil, err
 	}
-	if queryType == "query" {
-		return func(ctx context.Context) *QueryResult {
-			args := getArgs(generators)
-			return s.StmtQueryContext(ctx, query, args...)
-		}, nil
+	execute := stmt.StmtQueryContext
+	if kind == "exec" {
+		execute = stmt.StmtExecContext
 	}
-	return nil, errors.New("unknown query type")
-}
-
-// If SQL query is text-based, return raw function
-func getExecFunc(client *SQLClient, query string) (ExecFunc, error) {
-	queryType := DetectQueryType(query)
-	if queryType == "exec" {
-		return func(ctx context.Context) *QueryResult {
-			return client.ExecContext(ctx, query)
-		}, nil
-	}
-	if queryType == "query" {
-		return func(ctx context.Context) *QueryResult {
-			return client.QueryContext(ctx, query)
-		}, nil
-	}
-	return nil, errors.New("unknown query type")
+	return func(ctx context.Context) *QueryResult {
+		return execute(ctx, query, getArgs(generators)...)
+	}, stmt, nil
 }
 
 // Get list of values for SQL query from functions

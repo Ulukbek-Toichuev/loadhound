@@ -145,85 +145,36 @@ func TestMetric_AddThread(t *testing.T) {
 }
 
 func TestMetric_SubmitQueryResult(t *testing.T) {
-	metric, err := NewMetric()
-	require.NoError(t, err)
-
-	t.Run("should handle nil query result", func(t *testing.T) {
-		err := metric.SubmitQueryResult(nil)
-
-		assert.NoError(t, err)
-		assert.Equal(t, int64(0), metric.QueriesTotal)
-		assert.Equal(t, int64(0), metric.ErrorsTotal)
-		assert.Equal(t, int64(0), metric.RowsAffected)
-	})
-
-	t.Run("should process successful query result", func(t *testing.T) {
-		queryResult := &QueryResult{
-			RowsAffected: 5,
-			ResponseTime: 100 * time.Millisecond,
-			Err:          nil,
-		}
-
-		err := metric.SubmitQueryResult(queryResult)
-
-		assert.NoError(t, err)
-		assert.Equal(t, int64(1), metric.QueriesTotal)
-		assert.Equal(t, int64(0), metric.ErrorsTotal)
-		assert.Equal(t, int64(5), metric.RowsAffected)
-		assert.Empty(t, metric.ErrMap)
-	})
-
-	t.Run("should process failed query result", func(t *testing.T) {
-		testErr := errors.New("connection timeout")
-		queryResult := &QueryResult{
-			RowsAffected: 0,
-			ResponseTime: 50 * time.Millisecond,
-			Err:          testErr,
-		}
-
-		err := metric.SubmitQueryResult(queryResult)
-
-		assert.NoError(t, err)
-		assert.Equal(t, int64(2), metric.QueriesTotal) // Previous test added 1
-		assert.Equal(t, int64(1), metric.ErrorsTotal)
-		assert.Equal(t, int64(5), metric.RowsAffected) // Same as previous
-		assert.Equal(t, int64(1), metric.ErrMap[testErr.Error()])
-	})
-
-	t.Run("should accumulate multiple errors of same type", func(t *testing.T) {
-		testErr := errors.New("connection timeout")
-		queryResult := &QueryResult{
-			RowsAffected: 2,
-			ResponseTime: 75 * time.Millisecond,
-			Err:          testErr,
-		}
-
-		err := metric.SubmitQueryResult(queryResult)
-
-		assert.NoError(t, err)
-		assert.Equal(t, int64(3), metric.QueriesTotal)
-		assert.Equal(t, int64(2), metric.ErrorsTotal)
-		assert.Equal(t, int64(7), metric.RowsAffected)
-		assert.Equal(t, int64(2), metric.ErrMap[testErr.Error()])
-	})
-
-	t.Run("should handle different error types", func(t *testing.T) {
-		differentErr := errors.New("syntax error")
-		queryResult := &QueryResult{
-			RowsAffected: 1,
-			ResponseTime: 25 * time.Millisecond,
-			Err:          differentErr,
-		}
-
-		err := metric.SubmitQueryResult(queryResult)
-
-		assert.NoError(t, err)
-		assert.Equal(t, int64(4), metric.QueriesTotal)
-		assert.Equal(t, int64(3), metric.ErrorsTotal)
-		assert.Equal(t, int64(8), metric.RowsAffected)
-		assert.Equal(t, int64(2), metric.ErrMap["connection timeout"])
-		assert.Equal(t, int64(1), metric.ErrMap[differentErr.Error()])
-	})
+	timeout := errors.New("connection timeout")
+	success := &QueryResult{RowsAffected: 5, ResponseTime: 100 * time.Millisecond}
+	failure := &QueryResult{Err: timeout, ResponseTime: 50 * time.Millisecond}
+	repeated := &QueryResult{Err: timeout, RowsAffected: 2, ResponseTime: 75 * time.Millisecond}
+	other := &QueryResult{Err: errors.New("syntax error"), RowsAffected: 1, ResponseTime: 25 * time.Millisecond}
+	for _, tc := range []struct {
+		name                  string
+		samples               []*QueryResult
+		queries, failed, rows int64
+		counts                map[string]int64
+	}{
+		{"nil result", []*QueryResult{nil}, 0, 0, 0, map[string]int64{}},
+		{"success", []*QueryResult{success}, 1, 0, 5, map[string]int64{}},
+		{"failure", []*QueryResult{success, failure}, 2, 1, 5, map[string]int64{"connection timeout": 1}},
+		{"repeated", []*QueryResult{success, failure, repeated}, 3, 2, 7, map[string]int64{"connection timeout": 2}},
+		{"mixed", []*QueryResult{success, failure, repeated, other}, 4, 3, 8, map[string]int64{"connection timeout": 2, "syntax error": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metric, err := NewMetric()
+			require.NoError(t, err)
+			for _, q := range tc.samples {
+				require.NoError(t, metric.SubmitQueryResult(q))
+			}
+			assert.Equal(t, tc.queries, metric.QueriesTotal)
+			assert.Equal(t, tc.failed, metric.ErrorsTotal)
+			assert.Equal(t, tc.rows, metric.RowsAffected)
+			assert.Equal(t, tc.counts, metric.ErrMap)
+			assert.EqualValues(t, tc.queries, metric.Td.Count())
+		})
+	}
 }
 
 func TestMetric_GetSnapshot(t *testing.T) {
@@ -353,133 +304,27 @@ func TestMetric_GetQPS(t *testing.T) {
 	})
 }
 
-func TestMetric_GetSuccessRate(t *testing.T) {
-	metric, err := NewMetric()
-	require.NoError(t, err)
-
-	t.Run("should return 0 when no queries", func(t *testing.T) {
-		rate := metric.GetSuccessRate()
-
-		assert.Equal(t, float64(0), rate)
-	})
-
-	t.Run("should return 100% for all successful queries", func(t *testing.T) {
-		for i := 0; i < 10; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 1,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          nil,
-			}
-			err = metric.SubmitQueryResult(queryResult)
+func TestMetric_Rates(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		success, failed         int
+		successRate, failedRate float64
+	}{
+		{"empty", 0, 0, 0, 0}, {"success", 10, 0, 100, 0}, {"mixed", 10, 5, 200.0 / 3, 100.0 / 3}, {"failure", 0, 5, 0, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metric, err := NewMetric()
 			require.NoError(t, err)
-		}
-
-		rate := metric.GetSuccessRate()
-
-		assert.Equal(t, float64(100), rate)
-	})
-
-	t.Run("should calculate correct success rate with mixed results", func(t *testing.T) {
-		// Add 5 failed queries
-		for i := 0; i < 5; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 0,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          errors.New("error"),
+			for i := 0; i < tc.success; i++ {
+				require.NoError(t, metric.SubmitQueryResult(&QueryResult{}))
 			}
-			err = metric.SubmitQueryResult(queryResult)
-			require.NoError(t, err)
-		}
-
-		rate := metric.GetSuccessRate()
-
-		// 10 successful + 5 failed = 15 total
-		// 10 successful / 15 total * 100 = 66.67%
-		assert.InDelta(t, 66.666666, rate, 0.0001)
-	})
-
-	t.Run("should return 0% for all failed queries", func(t *testing.T) {
-		metric, err := NewMetric()
-		require.NoError(t, err)
-
-		for i := 0; i < 5; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 0,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          errors.New("error"),
+			for i := 0; i < tc.failed; i++ {
+				require.NoError(t, metric.SubmitQueryResult(&QueryResult{Err: errors.New("query failed")}))
 			}
-			err = metric.SubmitQueryResult(queryResult)
-			require.NoError(t, err)
-		}
-
-		rate := metric.GetSuccessRate()
-
-		assert.Equal(t, float64(0), rate)
-	})
-}
-
-func TestMetric_GetFailedRate(t *testing.T) {
-	metric, err := NewMetric()
-	require.NoError(t, err)
-
-	t.Run("should return 0 when no queries", func(t *testing.T) {
-		rate := metric.GetFailedRate()
-
-		assert.Equal(t, float64(0), rate)
-	})
-
-	t.Run("should return 0% for all successful queries", func(t *testing.T) {
-		for i := 0; i < 10; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 1,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          nil,
-			}
-			err = metric.SubmitQueryResult(queryResult)
-			require.NoError(t, err)
-		}
-
-		rate := metric.GetFailedRate()
-
-		assert.Equal(t, float64(0), rate)
-	})
-
-	t.Run("should calculate correct failure rate with mixed results", func(t *testing.T) {
-		// Add 5 failed queries to the 10 successful ones
-		for i := 0; i < 5; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 0,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          errors.New("error"),
-			}
-			err = metric.SubmitQueryResult(queryResult)
-			require.NoError(t, err)
-		}
-
-		rate := metric.GetFailedRate()
-
-		// 5 failed / 15 total * 100 = 33.33%
-		assert.InDelta(t, 33.333333, rate, 0.0001)
-	})
-
-	t.Run("should return 100% for all failed queries", func(t *testing.T) {
-		metric, err := NewMetric()
-		require.NoError(t, err)
-
-		for i := 0; i < 5; i++ {
-			queryResult := &QueryResult{
-				RowsAffected: 0,
-				ResponseTime: 10 * time.Millisecond,
-				Err:          errors.New("error"),
-			}
-			err = metric.SubmitQueryResult(queryResult)
-			require.NoError(t, err)
-		}
-
-		rate := metric.GetFailedRate()
-
-		assert.Equal(t, float64(100), rate)
-	})
+			assert.InDelta(t, tc.successRate, metric.GetSuccessRate(), 0.0001)
+			assert.InDelta(t, tc.failedRate, metric.GetFailedRate(), 0.0001)
+		})
+	}
 }
 
 func TestMetric_ConcurrencySafety(t *testing.T) {

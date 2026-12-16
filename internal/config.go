@@ -30,16 +30,18 @@ type RunConfig struct {
 // DbConfig defines settings required to connect to the database.
 type DbConfig struct {
 	Driver      string       `toml:"driver" json:"driver"`       // e.g., "postgres"
-	Dsn         string       `toml:"dsn" json:"dsn"`             // connection string
+	Dsn         string       `toml:"dsn" json:"-"`               // connection string
 	ConnPoolCfg *ConnPoolCfg `toml:"conn_pool" json:"conn_pool"` // optional connection pool settings
 }
 
 // ConnPoolCfg contains optional connection pool settings for database clients.
 type ConnPoolCfg struct {
-	MaxOpenConnections int           `toml:"max_open_connections" json:"max_open_connections"`
-	MaxIdleConnections int           `toml:"max_idle_connections" json:"max_idle_connections"`
-	ConnMaxIdleTime    time.Duration `toml:"conn_max_idle_time" json:"conn_max_idle_time"`
-	ConnMaxLifeTime    time.Duration `toml:"conn_max_life_time" json:"conn_max_life_time"`
+	MaxOpenConnections int            `toml:"max_open_connections" json:"max_open_connections"`
+	MaxIdleConnections int            `toml:"max_idle_connections" json:"max_idle_connections"`
+	ConnMaxIdleTime    time.Duration  `toml:"conn_max_idle_time" json:"conn_max_idle_time"`
+	ConnMaxLifeTime    time.Duration  `toml:"conn_max_life_time" json:"conn_max_life_time"`
+	LegacyLifetime     *time.Duration `toml:"conn_max_lifetime" json:"-"` // Accepted for older example files.
+	maxIdleSet         bool
 }
 
 func (cp *ConnPoolCfg) MarshalJSON() ([]byte, error) {
@@ -68,28 +70,10 @@ type ScenarioConfig struct {
 	Iterations      int              `toml:"iterations" json:"iterations"` // Number of iterations per thread
 	Duration        time.Duration    `toml:"duration" json:"duration"`     // Total duration of the scenario
 	Threads         int              `toml:"threads" json:"threads"`       // Number of concurrent threads
-	Pacing          time.Duration    `toml:"pacing" json:"pacing"`         // Delay between thread iterations
+	Pacing          time.Duration    `toml:"pacing" json:"pacing"`         // Minimum interval between iteration starts
 	RampUp          time.Duration    `toml:"ramp_up" json:"ramp_up"`       // Time to ramp from 0 to N threads
 	StatementConfig *StatementConfig `toml:"statement" json:"statement"`   // SQL statement to execute
-	Report          *Report          `json:"report"`
-}
-
-type Report struct {
-	Duration          string   `json:"scenario_duration"`
-	ThreadsTotal      int64    `json:"threads_total"`
-	IterationsTotal   int64    `json:"iterations_total"`
-	QueriesTotal      int64    `json:"queries_total"`
-	QPS               string   `json:"qps"`
-	RespMin           string   `json:"min_resp_time"`
-	RespMax           string   `json:"max_resp_time"`
-	SuccessRate       string   `json:"success_rate"`
-	FailedRate        string   `json:"failed_rate"`
-	P50               string   `json:"p50_resp_time"`
-	P90               string   `json:"p90_resp_time"`
-	P95               string   `json:"p95_resp_time"`
-	RowsAffectedTotal int64    `json:"affected_rows"`
-	ErrCount          int64    `json:"err_total"`
-	TopErrors         []string `json:"top_errors"`
+	Report          *Report          `toml:"-" json:"report"`
 }
 
 func (sc *ScenarioConfig) MarshalJSON() ([]byte, error) {
@@ -111,7 +95,7 @@ func (sc *ScenarioConfig) MarshalJSON() ([]byte, error) {
 type StatementConfig struct {
 	Name        string `toml:"name" json:"name"`                   // Optional label
 	PathToQuery string `toml:"path_to_query" json:"path_to_query"` // Path to file which contains query
-	Query       string `toml:"query" json:"query"`                 // SQL query text
+	Query       string `toml:"query" json:"-"`                     // SQL query text
 	Args        string `toml:"args" json:"args"`                   // Optional arguments for parameterized queries
 }
 
@@ -143,31 +127,62 @@ func GetConfig(path string) (*RunConfig, error) {
 		return nil, err
 	}
 
-	// Save query from file into field 'query' in statement config
-	for _, sc := range cfg.WorkflowConfig.Scenarios {
-		if sc.StatementConfig.PathToQuery != "" {
-			data, err := os.ReadFile(sc.StatementConfig.PathToQuery)
-			if err != nil {
-				return nil, err
+	for i, sc := range cfg.WorkflowConfig.Scenarios {
+		stmt := sc.StatementConfig
+		if stmt.PathToQuery != "" {
+			filename := stmt.PathToQuery
+			if !filepath.IsAbs(filename) {
+				filename = filepath.Join(filepath.Dir(path), filename)
 			}
-			sc.StatementConfig.Query = string(data)
+			data, err := os.ReadFile(filepath.Clean(filename))
+			if err != nil {
+				return nil, fmt.Errorf("scenario %d (%s): %w", i+1, sc.Name, err)
+			}
+			stmt.Query = string(data)
+		}
+		if strings.TrimSpace(stmt.Query) == "" {
+			return nil, fmt.Errorf("scenario %d (%s): query is empty", i+1, sc.Name)
+		}
+		if DetectQueryType(stmt.Query) == "unknown" {
+			return nil, fmt.Errorf("scenario %d (%s): unknown query type", i+1, sc.Name)
+		}
+		if stmt.Args != "" {
+			if _, err := GetGenerators(stmt.Args); err != nil {
+				return nil, fmt.Errorf("scenario %d (%s): %w", i+1, sc.Name, err)
+			}
 		}
 	}
 	return &cfg, nil
 }
 
-// Read data from path to config
 func readConfigFile(path string, out *RunConfig) error {
-	cleanPath := filepath.Clean(path)
-	if strings.Contains(cleanPath, "..") {
-		return errors.New("invalid file path: path traversal detected")
+	if strings.TrimSpace(path) == "" {
+		return errors.New("missing configuration file: use -run <file.toml>")
 	}
-	data, err := os.ReadFile(cleanPath)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return err
 	}
-	if err := toml.Unmarshal(data, out); err != nil {
+	meta, err := toml.Decode(string(data), out)
+	if err != nil {
 		return err
+	}
+	if unknown := meta.Undecoded(); len(unknown) > 0 {
+		return fmt.Errorf("unknown configuration key %q", unknown[0].String())
+	}
+	if out.DbConfig != nil && out.DbConfig.ConnPoolCfg != nil {
+		pool := out.DbConfig.ConnPoolCfg
+		pool.maxIdleSet = meta.IsDefined("db", "conn_pool", "max_idle_connections")
+		if pool.LegacyLifetime != nil {
+			if meta.IsDefined("db", "conn_pool", "conn_max_life_time") {
+				return errors.New("specify only one of conn_max_life_time and conn_max_lifetime")
+			}
+			pool.ConnMaxLifeTime = *pool.LegacyLifetime
+			pool.LegacyLifetime = nil
+		}
+	}
+	if out.OutputConfig != nil && out.OutputConfig.LogConfig != nil && out.OutputConfig.LogConfig.Level == "" {
+		out.OutputConfig.LogConfig.Level = "info"
 	}
 	return nil
 }
@@ -182,58 +197,81 @@ func validateConfig(cfg *RunConfig) error {
 		return errors.New("database configuration is nil")
 	}
 	// Validate database driver type
-	if cfg.DbConfig.Driver == "" {
+	if strings.TrimSpace(cfg.DbConfig.Driver) == "" {
 		return errors.New("database driver is empty")
 	}
 	// Validate database destination
-	if cfg.DbConfig.Dsn == "" {
+	if strings.TrimSpace(cfg.DbConfig.Dsn) == "" {
 		return errors.New("database destination (dsn) is empty")
 	}
 
+	if pool := cfg.DbConfig.ConnPoolCfg; pool != nil {
+		if pool.MaxOpenConnections < 0 || pool.MaxIdleConnections < 0 || pool.ConnMaxIdleTime < 0 || pool.ConnMaxLifeTime < 0 {
+			return errors.New("connection pool limits and durations cannot be negative")
+		}
+	}
 	// Validate workflow
 	if cfg.WorkflowConfig == nil {
 		return errors.New("workflow is nil")
 	}
 
 	// Validate scenarios configuration list
-	if cfg.WorkflowConfig.Scenarios == nil {
-		return errors.New("non scenarios set for test")
-	}
 	if len(cfg.WorkflowConfig.Scenarios) == 0 {
 		return errors.New("non scenarios set for test")
 	}
 
-	// Range and validate in scenarios configuration list
-	for _, sc := range cfg.WorkflowConfig.Scenarios {
-		dur := sc.Duration
-		iter := sc.Iterations
-		pacing := sc.Pacing
-		if dur == 0 && iter == 0 {
-			return fmt.Errorf("either duration: (%v) or iteration: (%d) must be set", dur, iter)
+	for i, sc := range cfg.WorkflowConfig.Scenarios {
+		if sc == nil {
+			return fmt.Errorf("scenario %d is nil", i+1)
 		}
-		if dur > 0 && iter > 0 {
-			return fmt.Errorf("duration: (%v) and iteration: (%d) are mutual exclusion - specify only one", dur, iter)
+		if err := validateScenario(sc); err != nil {
+			return fmt.Errorf("scenario %d (%s): %w", i+1, sc.Name, err)
 		}
-		if dur > 0 && pacing > dur {
-			return fmt.Errorf("pacing: (%v) cannot be more than test duration: (%v)", pacing, dur)
-		}
-		if sc.Threads <= 0 {
-			return errors.New("threads count must be >= 1")
-		}
+	}
+	return nil
+}
 
-		// Validate scenarios statement config
-		if sc.StatementConfig == nil {
-			return errors.New("statement is nil")
-		}
+func validateExecution(sc *ScenarioConfig) error {
+	if sc == nil {
+		return errors.New("scenario is nil")
+	}
+	if sc.Duration < 0 || sc.Iterations < 0 || sc.Pacing < 0 || sc.RampUp < 0 {
+		return errors.New("duration, iterations, pacing and ramp_up cannot be negative")
+	}
+	dur := sc.Duration
+	iter := sc.Iterations
+	pacing := sc.Pacing
+	if dur == 0 && iter == 0 {
+		return fmt.Errorf("either duration: (%v) or iteration: (%d) must be set", dur, iter)
+	}
+	if dur > 0 && iter > 0 {
+		return fmt.Errorf("duration: (%v) and iteration: (%d) are mutual exclusion - specify only one", dur, iter)
+	}
+	if dur > 0 && pacing > dur {
+		return fmt.Errorf("pacing: (%v) cannot be more than test duration: (%v)", pacing, dur)
+	}
+	if sc.Threads <= 0 {
+		return errors.New("threads count must be >= 1")
+	}
 
-		// Validate statement query source
-		if sc.StatementConfig.Query == "" && sc.StatementConfig.PathToQuery == "" {
-			return errors.New("query is empty")
-		}
-		if sc.StatementConfig.Query != "" && sc.StatementConfig.PathToQuery != "" {
-			return fmt.Errorf("query: (%s) and path to file with query: (%s) are mutual exclusion - specify only one",
-				sc.StatementConfig.Query, sc.StatementConfig.PathToQuery)
-		}
+	// Validate scenarios statement config
+	if sc.StatementConfig == nil {
+		return errors.New("statement is nil")
+	}
+
+	return nil
+}
+
+func validateScenario(sc *ScenarioConfig) error {
+	if err := validateExecution(sc); err != nil {
+		return err
+	}
+	stmt := sc.StatementConfig
+	if stmt.Query != "" && stmt.PathToQuery != "" {
+		return errors.New("query and path_to_query are mutually exclusive")
+	}
+	if strings.TrimSpace(stmt.Query) == "" && strings.TrimSpace(stmt.PathToQuery) == "" {
+		return errors.New("query is empty")
 	}
 	return nil
 }
