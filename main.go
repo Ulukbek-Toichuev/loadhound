@@ -22,68 +22,115 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const version = "v0.2.1"
+const version = internal.Version
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	os.Exit(cli(os.Args[1:], internal.GenerateReport))
 }
 
-func run(args []string) (runErr error) {
+type reportFunc func(*internal.RunResult, *internal.OutputConfig) error
+
+func cli(args []string, report reportFunc) int {
+	result, err := execute(args, report)
+	// Wait for all deferred cleanup before choosing the CI exit code.
+	violations := result.ThresholdError()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, errors.Join(err, violations))
+		return 1
+	}
+	if violations != nil {
+		fmt.Fprintln(os.Stderr, violations)
+		return 2
+	}
+	return 0
+}
+
+func execute(args []string, report reportFunc) (result *internal.RunResult, runErr error) {
 	flags := flag.NewFlagSet("loadhound", flag.ContinueOnError)
 	flags.Usage = usage
 	runFlag := flags.String("run", "", "Path to *.toml file with test configuration")
+	validateFlag := flags.String("validate", "", "Validate a TOML configuration without connecting to the database")
 	versionFlag := flags.Bool("version", false, "Get LoadHound current version")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	if len(args) == 0 {
 		usage()
-		return nil
+		return nil, nil
 	}
 	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		return nil, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	// Check flag presence so an explicitly empty path cannot bypass a conflict.
+	var hasRun, hasValidate bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "run":
+			hasRun = true
+		case "validate":
+			hasValidate = true
+		}
+	})
+	if hasRun && hasValidate {
+		return nil, errors.New("-run and -validate are mutually exclusive")
 	}
 	if *versionFlag {
+		if hasValidate {
+			return nil, errors.New("-validate and -version are mutually exclusive")
+		}
 		fmt.Println(version)
-		return nil
+		return nil, nil
 	}
+	path := *runFlag
+	if hasValidate {
+		path = *validateFlag
+	}
+	plan, err := internal.LoadExecutionPlan(path)
+	if err != nil {
+		return nil, err
+	}
+	if hasValidate {
+		_, err := fmt.Print(plan.Summary())
+		return nil, err
+	}
+
 	globalCtx, globalStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT)
 	defer globalStop()
-
-	// Get configuration from file
-	cfg, err := internal.GetConfig(*runFlag)
+	logger, err := plan.NewLogger()
 	if err != nil {
-		return err
-	}
-
-	// Get logger instance
-	logger, err := internal.GetLogger(cfg.OutputConfig)
-	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer func() { runErr = errors.Join(runErr, logger.Close()) }()
-	printWelcome(&logger.Logger, *runFlag, len(cfg.WorkflowConfig.Scenarios))
-	workflow := internal.NewWorkflow(cfg, &logger.Logger)
-	if err := workflow.Run(globalCtx); err != nil {
-		logger.Error().Err(err).Msg("Test ended with errors")
-		return err
+	printWelcome(&logger.Logger, path, plan.ScenarioCount())
+	workflow := internal.NewWorkflow(plan, &logger.Logger)
+	result, err = workflow.Run(globalCtx)
+	// Failed and canceled scenarios still have useful partial results.
+	if reportErr := report(result, plan.OutputConfig()); reportErr != nil {
+		err = errors.Join(err, fmt.Errorf("write report: %w", reportErr))
 	}
-	return nil
+	if err != nil {
+		logger.Error().Err(err).Msg("Test ended with errors")
+	}
+	return result, err
 }
 
 func usage() {
 	usage := `Usage of LoadHound:
-  -run
-      Path to your *.toml file for running test
+  -run <file.toml>
+      Run a load test
+  -validate <file.toml>
+      Check configuration and print the plan without connecting to a database
   -version
-      Get LoadHound version`
+      Print the LoadHound version
+
+Exit codes:
+  0  Success
+  1  Configuration, execution or output error
+  2  Performance threshold failed`
 	fmt.Println(usage)
 }
 

@@ -1,0 +1,126 @@
+{
+  "db": {
+    "driver": "cli-test",
+    "conn_pool": {
+      "conn_max_idle_time": "30s",
+      "conn_max_life_time": "1m0s",
+      "max_open_connections": 1,
+      "max_idle_connections": 1
+    }
+  },
+  "workflow": {
+    "scenarios": [
+      {
+        "duration": "0s",
+        "pacing": "1ms",
+        "ramp_up": "0s",
+        "name": "write",
+        "iterations": 3,
+        "threads": 1,
+        "statement": {
+          "name": "partial",
+          "path_to_query": "",
+          "args": ""
+        },
+        "report": {
+          "status": "completed_with_errors",
+          "scenario_duration": "<duration>",
+          "threads_total": 1,
+          "iterations_total": 3,
+          "queries_total": 3,
+          "qps": "<qps>",
+          "min_resp_time": "<duration>",
+          "max_resp_time": "<duration>",
+          "success_rate": "66.67%",
+          "failed_rate": "33.33%",
+          "p50_resp_time": "<duration>",
+          "p90_resp_time": "<duration>",
+          "p95_resp_time": "<duration>",
+          "affected_rows": 2,
+          "err_total": 1,
+          "top_errors": [
+            "synthetic failure"
+          ],
+          "top_error_counts": {
+            "synthetic failure": 1
+          }
+        }
+      },
+      {
+        "duration": "0s",
+        "pacing": "0s",
+        "ramp_up": "0s",
+        "name": "write",
+        "iterations": 2,
+        "threads": 2,
+        "statement": {
+          "name": "ok",
+          "path_to_query": "",
+          "args": ""
+        },
+        "report": {
+          "status": "completed",
+          "scenario_duration": "<duration>",
+          "threads_total": 2,
+          "iterations_total": 4,
+          "queries_total": 4,
+          "qps": "<qps>",
+          "min_resp_time": "<duration>",
+          "max_resp_time": "<duration>",
+          "success_rate": "100.00%",
+          "failed_rate": "0.00%",
+          "p50_resp_time": "<duration>",
+          "p90_resp_time": "<duration>",
+          "p95_resp_time": "<duration>",
+          "affected_rows": 4,
+          "err_total": 0,
+          "top_errors": [],
+          "top_error_counts": {}
+        }
+      },
+      {
+        "duration": "5ms",
+        "pacing": "0s",
+        "ramp_up": "1h0m0s",
+        "name": "no samples",
+        "iterations": 0,
+        "threads": 1,
+        "statement": {
+          "name": "",
+          "path_to_query": "",
+          "args": ""
+        },
+        "report": {
+          "status": "empty",
+          "scenario_duration": "<duration>",
+          "threads_total": 0,
+          "iterations_total": 0,
+          "queries_total": 0,
+          "qps": "0.00",
+          "min_resp_time": null,
+          "max_resp_time": null,
+          "success_rate": "0.00%",
+          "failed_rate": "0.00%",
+          "p50_resp_time": null,
+          "p90_resp_time": null,
+          "p95_resp_time": null,
+          "affected_rows": 0,
+          "err_total": 0,
+          "top_errors": [],
+          "top_error_counts": {}
+        }
+      }
+    ]
+  },
+  "output": {
+    "report": {
+      "to_file": true,
+      "to_console": true
+    },
+    "log": {
+      "level": "info",
+      "to_file": false,
+      "to_console": true
+    }
+  }
+}

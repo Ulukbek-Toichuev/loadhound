@@ -23,7 +23,8 @@ func TestNewMetric(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotNil(t, metric)
 		assert.NotNil(t, metric.mu)
-		assert.NotNil(t, metric.Td)
+		assert.NotNil(t, metric.all.digest)
+		assert.NotNil(t, metric.success.digest)
 		assert.NotNil(t, metric.ErrMap)
 		assert.Equal(t, int64(0), metric.IterationsTotal)
 		assert.Equal(t, int64(0), metric.ThreadsTotal)
@@ -172,7 +173,8 @@ func TestMetric_SubmitQueryResult(t *testing.T) {
 			assert.Equal(t, tc.failed, metric.ErrorsTotal)
 			assert.Equal(t, tc.rows, metric.RowsAffected)
 			assert.Equal(t, tc.counts, metric.ErrMap)
-			assert.EqualValues(t, tc.queries, metric.Td.Count())
+			assert.EqualValues(t, tc.queries, metric.all.digest.Count())
+			assert.EqualValues(t, tc.queries-tc.failed, metric.success.digest.Count())
 		})
 	}
 }
@@ -215,7 +217,8 @@ func TestMetric_GetSnapshot(t *testing.T) {
 		}
 
 		// Verify TDigest is cloned (not the same instance)
-		assert.NotSame(t, metric.Td, snapshot.Td)
+		assert.NotSame(t, metric.all.digest, snapshot.all.digest)
+		assert.NotSame(t, metric.success.digest, snapshot.success.digest)
 	})
 
 	t.Run("snapshot should be independent", func(t *testing.T) {
@@ -234,6 +237,8 @@ func TestMetric_GetSnapshot(t *testing.T) {
 
 		// Snapshot should remain unchanged
 		assert.Equal(t, originalQueries, snapshot.QueriesTotal)
+		assert.Zero(t, snapshot.success.digest.Count())
+		assert.EqualValues(t, 1, metric.success.digest.Count())
 		assert.NotEqual(t, metric.QueriesTotal, snapshot.QueriesTotal)
 	})
 }
@@ -382,4 +387,113 @@ func TestMetric_ConcurrencySafety(t *testing.T) {
 		assert.Equal(t, snapshot1.QueriesTotal, snapshot2.QueriesTotal)
 		assert.Equal(t, snapshot1.ErrorsTotal, snapshot2.ErrorsTotal)
 	})
+}
+
+func TestMetricMergeSeparatesSuccessFromFastFailures(t *testing.T) {
+	fast, err := NewMetric()
+	require.NoError(t, err)
+	slow, err := NewMetric()
+	require.NoError(t, err)
+	empty, err := NewMetric()
+	require.NoError(t, err)
+
+	// Include partial reads from failed queries. No failed latency may enter
+	// the successful sample, even when all errors come from one worker.
+	failure := &QueryResult{ResponseTime: time.Millisecond, RowsRead: 1, Err: errors.New("late read error")}
+	for range 99 {
+		require.NoError(t, fast.SubmitQueryResult(failure))
+	}
+	const delay = 600*time.Millisecond + time.Nanosecond
+	require.NoError(t, slow.SubmitQueryResult(&QueryResult{ResponseTime: delay, RowsAffected: 2}))
+
+	for _, workers := range [][]*Metric{{empty, fast, slow}, {slow, fast, empty}} {
+		total, err := NewMetric()
+		require.NoError(t, err)
+		for _, worker := range workers {
+			require.NoError(t, total.Merge(worker))
+		}
+		r := newScenarioResult(&ScenarioConfig{StatementConfig: &StatementConfig{}}, total.GetSnapshot())
+		require.Equal(t, "completed_with_errors", r.Status)
+		require.EqualValues(t, 100, r.QueriesTotal)
+		require.EqualValues(t, 99, r.ErrCount)
+		require.EqualValues(t, 1, r.SuccessfulTotal)
+		require.EqualValues(t, 99, r.RowsRead)
+		require.EqualValues(t, 2, r.RowsAffected)
+		require.EqualValues(t, 101, r.RowsAffectedTotal)
+		require.NotNil(t, r.Latency)
+		require.EqualValues(t, 100, r.Latency.Count)
+		require.Equal(t, time.Millisecond, r.Latency.Min)
+		require.Equal(t, delay, r.Latency.Max)
+		require.InDelta(t, time.Millisecond, r.Latency.P95, 1)
+		require.Equal(t, &LatencyStats{
+			Count: 1, Min: delay, Max: delay, P50: delay, P90: delay, P95: delay, P99: delay,
+		}, r.SuccessLatency)
+		report := formatReport(r)
+		require.Equal(t, "99.00%", report.FailedRate)
+		require.EqualValues(t, 101, report.RowsAffectedTotal)
+		require.EqualValues(t, 99, report.Metrics.RowsRead)
+		require.EqualValues(t, 2, report.Metrics.RowsAffected)
+		require.Equal(t, 600.000001, *report.Metrics.LatencySuccessMS.P99)
+		require.EqualValues(t, 99, fast.all.digest.Count())
+		require.EqualValues(t, 1, slow.success.digest.Count())
+	}
+}
+
+func TestMetricMergedP99UsesSamplesFromEveryWorker(t *testing.T) {
+	total, err := NewMetric()
+	require.NoError(t, err)
+	// p95 is in the fast worker, p99 in the slow one. The largest value is
+	// an outlier, so neither averaging worker percentiles nor using max works.
+	for _, group := range []struct {
+		count   int
+		latency time.Duration
+	}{{970, time.Millisecond}, {29, 90 * time.Millisecond}, {1, time.Second}} {
+		worker, err := NewMetric()
+		require.NoError(t, err)
+		for i := 0; i < group.count; i++ {
+			require.NoError(t, worker.SubmitQueryResult(&QueryResult{ResponseTime: group.latency}))
+		}
+		require.NoError(t, total.Merge(worker))
+	}
+	// Keep the two distributions distinct after the worker merges.
+	require.NoError(t, total.SubmitQueryResult(&QueryResult{ResponseTime: 0, Err: errors.New("failed")}))
+	r := newScenarioResult(&ScenarioConfig{StatementConfig: &StatementConfig{}}, total)
+	require.EqualValues(t, 1001, r.Latency.Count)
+	require.Zero(t, r.Latency.Min)
+	require.EqualValues(t, 1000, r.SuccessLatency.Count)
+	require.Equal(t, time.Millisecond, r.SuccessLatency.Min)
+	for _, dist := range []*LatencyStats{r.Latency, r.SuccessLatency} {
+		require.NotNil(t, dist)
+		require.Equal(t, time.Second, dist.Max)
+		require.InDelta(t, time.Millisecond, dist.P95, 1)
+		require.InDelta(t, 90*time.Millisecond, dist.P99, 1)
+	}
+}
+
+func TestMetricMergeDoesNotShareSamples(t *testing.T) {
+	source, err := NewMetric()
+	require.NoError(t, err)
+	merged, err := NewMetric()
+	require.NoError(t, err)
+	require.NoError(t, source.SubmitQueryResult(&QueryResult{ResponseTime: time.Millisecond}))
+	require.NoError(t, merged.Merge(source))
+	snapshot := source.GetSnapshot()
+	// Cloned digests must be safe to extend independently, including during
+	// compression, where the t-digest implementation uses random numbers.
+	for i, m := range []*Metric{source, merged, snapshot} {
+		t.Run([]string{"source", "merged", "snapshot"}[i], func(t *testing.T) {
+			t.Parallel()
+			for j := range 2000 {
+				require.NoError(t, m.SubmitQueryResult(&QueryResult{ResponseTime: time.Duration(j + i)}))
+			}
+			r := newScenarioResult(&ScenarioConfig{StatementConfig: &StatementConfig{}}, m)
+			require.Equal(t, r.Latency, r.SuccessLatency)
+			require.NotSame(t, r.Latency, r.SuccessLatency)
+			for _, dist := range []*LatencyStats{r.Latency, r.SuccessLatency} {
+				require.EqualValues(t, 2001, dist.Count)
+				require.Equal(t, time.Duration(i), dist.Min)
+				require.Equal(t, time.Millisecond, dist.Max)
+			}
+		})
+	}
 }

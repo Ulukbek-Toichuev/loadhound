@@ -139,163 +139,27 @@ func TestLaunchOffset(t *testing.T) {
 	}
 }
 
+func mustPlan(t *testing.T, cfg *RunConfig) *ExecutionPlan {
+	t.Helper()
+	plan, err := buildExecutionPlan(cfg, ".")
+	require.NoError(t, err)
+	return plan
+}
+
 func TestNewWorkflow(t *testing.T) {
-	// Create a test logger
-	logger := zerolog.Nop() // No-op logger for testing
-
-	tests := []struct {
-		name     string
-		cfg      *RunConfig
-		logger   *zerolog.Logger
-		wantNil  bool
-		validate func(t *testing.T, w *Workflow)
-	}{
-		{
-			name: "valid config and logger",
-			cfg: &RunConfig{
-				DbConfig: &DbConfig{
-					Driver: "postgres",
-					Dsn:    "host=localhost",
-				},
-				WorkflowConfig: &WorkflowConfig{
-					Scenarios: []*ScenarioConfig{
-						{
-							Name:     "test_scenario",
-							Threads:  1,
-							Duration: 10 * time.Second,
-							Pacing:   100 * time.Millisecond,
-							StatementConfig: &StatementConfig{
-								Query: "SELECT 1",
-							},
-						},
-					},
-				},
-			},
-			logger:  &logger,
-			wantNil: false,
-			validate: func(t *testing.T, w *Workflow) {
-				assert.NotNil(t, w.cfg)
-				assert.NotNil(t, w.logger)
-				assert.Equal(t, "postgres", w.cfg.DbConfig.Driver)
-				assert.Equal(t, "host=localhost", w.cfg.DbConfig.Dsn)
-				assert.Len(t, w.cfg.WorkflowConfig.Scenarios, 1)
-			},
-		},
-		{
-			name:    "nil config",
-			cfg:     nil,
-			logger:  &logger,
-			wantNil: false, // Constructor doesn't validate nil, just assigns
-			validate: func(t *testing.T, w *Workflow) {
-				assert.Nil(t, w.cfg)
-				assert.NotNil(t, w.logger)
-			},
-		},
-		{
-			name: "nil logger",
-			cfg: &RunConfig{
-				DbConfig: &DbConfig{
-					Driver: "mysql",
-					Dsn:    "user:pass@localhost/db",
-				},
-				WorkflowConfig: &WorkflowConfig{
-					Scenarios: []*ScenarioConfig{},
-				},
-			},
-			logger:  nil,
-			wantNil: false,
-			validate: func(t *testing.T, w *Workflow) {
-				assert.NotNil(t, w.cfg)
-				assert.Nil(t, w.logger)
-				assert.Equal(t, "mysql", w.cfg.DbConfig.Driver)
-			},
-		},
-		{
-			name: "empty scenarios",
-			cfg: &RunConfig{
-				DbConfig: &DbConfig{
-					Driver: "sqlite3",
-					Dsn:    ":memory:",
-				},
-				WorkflowConfig: &WorkflowConfig{
-					Scenarios: []*ScenarioConfig{},
-				},
-			},
-			logger:  &logger,
-			wantNil: false,
-			validate: func(t *testing.T, w *Workflow) {
-				assert.NotNil(t, w.cfg)
-				assert.NotNil(t, w.logger)
-				assert.Empty(t, w.cfg.WorkflowConfig.Scenarios)
-			},
-		},
-		{
-			name: "multiple scenarios",
-			cfg: &RunConfig{
-				DbConfig: &DbConfig{
-					Driver: "postgres",
-					Dsn:    "host=localhost",
-				},
-				WorkflowConfig: &WorkflowConfig{
-					Scenarios: []*ScenarioConfig{
-						{
-							Name:     "scenario_1",
-							Threads:  2,
-							Duration: 5 * time.Second,
-							Pacing:   200 * time.Millisecond,
-							StatementConfig: &StatementConfig{
-								Query: "SELECT * FROM users",
-							},
-						},
-						{
-							Name:       "scenario_2",
-							Threads:    1,
-							Iterations: 100,
-							Pacing:     50 * time.Millisecond,
-							StatementConfig: &StatementConfig{
-								Query: "INSERT INTO logs VALUES (?)",
-								Args:  "randIntRange 1 1000",
-							},
-						},
-					},
-				},
-			},
-			logger:  &logger,
-			wantNil: false,
-			validate: func(t *testing.T, w *Workflow) {
-				assert.NotNil(t, w.cfg)
-				assert.NotNil(t, w.logger)
-				assert.Len(t, w.cfg.WorkflowConfig.Scenarios, 2)
-
-				scenarios := w.cfg.WorkflowConfig.Scenarios
-				assert.Equal(t, "scenario_1", scenarios[0].Name)
-				assert.Equal(t, 2, scenarios[0].Threads)
-				assert.Equal(t, 5*time.Second, scenarios[0].Duration)
-
-				assert.Equal(t, "scenario_2", scenarios[1].Name)
-				assert.Equal(t, 1, scenarios[1].Threads)
-				assert.Equal(t, 100, scenarios[1].Iterations)
-				assert.Equal(t, "randIntRange 1 1000", scenarios[1].StatementConfig.Args)
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := NewWorkflow(tt.cfg, tt.logger)
-
-			if tt.wantNil {
-				assert.Nil(t, got)
-				return
-			}
-
-			require.NotNil(t, got)
-
-			if tt.validate != nil {
-				tt.validate(t, got)
-			}
-		})
-	}
+	logger := zerolog.Nop()
+	cfg, _ := testWorkflow(
+		&ScenarioConfig{Name: "read", Duration: time.Second, Threads: 2, StatementConfig: &StatementConfig{Query: "SELECT 1"}},
+		&ScenarioConfig{Name: "write", Iterations: 10, Threads: 1, StatementConfig: &StatementConfig{Query: "UPDATE t SET x=?", Args: "randBool"}},
+	)
+	plan := mustPlan(t, cfg)
+	w := NewWorkflow(plan, &logger)
+	require.Same(t, plan, w.plan)
+	require.Same(t, &logger, w.logger)
+	require.Equal(t, 2, w.plan.ScenarioCount())
+	require.Equal(t, "query", w.plan.scenarios[0].statement.kind)
+	require.Equal(t, "exec", w.plan.scenarios[1].statement.kind)
+	require.Len(t, w.plan.scenarios[1].statement.generators, 1)
 }
 
 // Benchmark tests for performance validation

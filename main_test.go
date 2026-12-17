@@ -15,21 +15,47 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/Ulukbek-Toichuev/loadhound/internal"
 	"github.com/stretchr/testify/require"
 )
 
 type cliDriver struct{}
-type cliConn struct{}
+type cliConn struct{ failedOnce, failClose bool }
 
-func (cliDriver) Open(string) (driver.Conn, error)  { return cliConn{}, nil }
-func (cliConn) Close() error                        { return nil }
+var cliOpens, countedAttempts atomic.Int64
+
+func (cliDriver) Open(dsn string) (driver.Conn, error) {
+	cliOpens.Add(1)
+	return &cliConn{failClose: dsn == "close-error"}, nil
+}
+func (c cliConn) Close() error {
+	if c.failClose {
+		return errors.New("synthetic close error")
+	}
+	return nil
+}
 func (cliConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected transaction") }
 func (cliConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }
-func (cliConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
-	if query == "DELETE FROM failing" {
+func (c *cliConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if (query == "DELETE FROM ten_errors" && countedAttempts.Add(1) <= 10) ||
+		(query == "DELETE FROM eleven_errors" && countedAttempts.Add(1) <= 11) {
+		return nil, errors.New("synthetic failure")
+	}
+	if query == "DELETE FROM timeout_all" || (query == "DELETE FROM timeout_once" && !c.failedOnce) {
+		c.failedOnce = true
+		if _, ok := ctx.Deadline(); !ok {
+			return nil, errors.New("missing query deadline")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if query == "DELETE FROM failing" || (query == "DELETE FROM partial" && !c.failedOnce) {
+		c.failedOnce = true
 		return nil, errors.New("synthetic failure")
 	}
 	return driver.RowsAffected(1), nil
@@ -37,12 +63,21 @@ func (cliConn) ExecContext(_ context.Context, query string, _ []driver.NamedValu
 
 var registerCLI sync.Once
 
+// Tests of command parsing inspect errors directly. Process tests exercise cli.
+func run(args []string) error {
+	result, err := execute(args, internal.GenerateReport)
+	return errors.Join(err, result.ThresholdError())
+}
+
 func TestCLI(t *testing.T) {
 	registerCLI.Do(func() { sql.Register("cli-test", cliDriver{}) })
-	require.Equal(t, "v0.2.1", version)
+	require.Equal(t, "v0.3.0", version)
+	require.Equal(t, version, strings.TrimSpace(cliProcess(t, t.TempDir(), 0, "-version")))
 	require.NoError(t, run(nil))
 	require.NoError(t, run([]string{"-version"}))
-	require.NoError(t, run([]string{"-h"}))
+	help := cliProcess(t, t.TempDir(), 0, "-h")
+	require.Contains(t, help, "-validate")
+	require.Contains(t, help, "2  Performance threshold failed")
 	require.Error(t, run([]string{"unexpected"}))
 	require.Error(t, run([]string{"-run", filepath.Join(t.TempDir(), "missing.toml")}))
 	path := filepath.Join(t.TempDir(), "load.toml")

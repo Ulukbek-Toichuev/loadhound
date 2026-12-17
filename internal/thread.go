@@ -65,7 +65,11 @@ func (t *Thread) exec(ctx context.Context) {
 		return
 	}
 	if result.Err != nil {
-		t.logger.Error().Err(result.Err).Str("duration", result.ResponseTime.String()).Msg("Query execution failed")
+		event := t.logger.Error().Err(result.Err).Str("duration", result.ResponseTime.String())
+		if result.TimedOut {
+			event.Bool("query_timeout", true)
+		}
+		event.Msg("Query execution failed")
 		return
 	}
 	t.logger.Trace().Str("duration", result.ResponseTime.String()).Msg("Query executed successfully")

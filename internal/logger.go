@@ -8,6 +8,7 @@ Licensed under the MIT License.
 package internal
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -34,17 +35,22 @@ func outputFile(prefix, extension string) (*os.File, error) {
 	return os.CreateTemp(".", prefix+stamp+"_*"+extension)
 }
 
-func GetLogger(cfg *OutputConfig) (*Logger, error) {
+func parseLogLevel(cfg *OutputConfig) (zerolog.Level, error) {
+	if cfg == nil || cfg.LogConfig == nil || cfg.LogConfig.Level == "" {
+		return zerolog.InfoLevel, nil
+	}
+	level, err := zerolog.ParseLevel(cfg.LogConfig.Level)
+	if err != nil {
+		return zerolog.NoLevel, fmt.Errorf("output.log.level: invalid level %q (expected trace, debug, info, warn, error, fatal or panic)", cfg.LogConfig.Level)
+	}
+	return level, nil
+}
+
+// NewLogger opens destinations only when the validated plan is executed.
+func (p *ExecutionPlan) NewLogger() (*Logger, error) {
+	cfg := p.output
 	if cfg == nil || cfg.LogConfig == nil || (!cfg.LogConfig.ToConsole && !cfg.LogConfig.ToFile) {
 		return &Logger{Logger: zerolog.Nop()}, nil
-	}
-	level := zerolog.InfoLevel
-	if cfg.LogConfig.Level != "" {
-		parsed, err := zerolog.ParseLevel(cfg.LogConfig.Level)
-		if err != nil {
-			return nil, err
-		}
-		level = parsed
 	}
 	var writers []io.Writer
 	if cfg.LogConfig.ToConsole {
@@ -59,6 +65,6 @@ func GetLogger(cfg *OutputConfig) (*Logger, error) {
 		file = f
 		writers = append(writers, f)
 	}
-	logger := zerolog.New(zerolog.MultiLevelWriter(writers...)).Level(level).With().Timestamp().Logger()
+	logger := zerolog.New(zerolog.MultiLevelWriter(writers...)).Level(p.logLevel).With().Timestamp().Logger()
 	return &Logger{Logger: logger, file: file}, nil
 }
