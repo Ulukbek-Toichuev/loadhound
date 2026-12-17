@@ -1,0 +1,44 @@
+# Copy to a private file and set the DSN for a local test database.
+# Both scenarios run concurrently. No tables or setup scripts are needed.
+[db]
+driver = "postgres"
+dsn = "postgres://loadhound@127.0.0.1:5432/loadhound?sslmode=disable"
+
+[db.conn_pool]
+max_open_connections = 4
+max_idle_connections = 2
+
+[[workflow.scenarios]]
+name = "ping"
+threads = 2
+iterations = 5
+query_timeout = "5s"
+
+[workflow.scenarios.statement]
+query = "SELECT 1"
+
+[workflow.scenarios.thresholds]
+max_failed_rate_pct = 0
+min_successful = 10
+
+[[workflow.scenarios]]
+name = "prepared"
+threads = 2
+iterations = 50
+pacing = "10ms"
+query_timeout = "5s"
+
+[workflow.scenarios.statement]
+query = "SELECT CAST($1 AS INTEGER)"
+args = "randIntRange 1 1000"
+
+# Adjust these illustrative latency limits for the target environment.
+[workflow.scenarios.thresholds]
+max_failed_rate_pct = 1.0
+max_success_p95 = "250ms"
+max_success_p99 = "750ms"
+min_successful = 99
+
+[output.report]
+to_console = true
+to_file = true

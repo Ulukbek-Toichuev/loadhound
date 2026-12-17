@@ -125,7 +125,12 @@ func usage() {
   -validate <file.toml>
       Check configuration and print the plan without connecting to a database
   -version
-      Get LoadHound version`
+      Print the LoadHound version
+
+Exit codes:
+  0  Success
+  1  Configuration, execution or output error
+  2  Performance threshold failed`
 	fmt.Println(usage)
 }
 

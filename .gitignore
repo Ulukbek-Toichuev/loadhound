@@ -25,6 +25,8 @@ go.work.sum
 .env
 
 *.toml
+!examples/postgres.toml
+!examples/mysql.toml
 
 *.log
 
@@ -41,6 +43,7 @@ go.work.sum
 
 # .json files
 *.json
+!examples/report.json
 
 # Sanitized CLI compatibility fixtures
 !internal/testdata/v0.2.1/report.toml

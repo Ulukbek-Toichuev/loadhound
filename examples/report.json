@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "loadhound_version": "v0.3.0",
+  "pool": {
+    "wait_count": 0,
+    "wait_duration_ms": 0
+  },
+  "db": {
+    "driver": "mysql",
+    "conn_pool": {
+      "conn_max_idle_time": "0s",
+      "conn_max_life_time": "0s",
+      "max_open_connections": 4,
+      "max_idle_connections": 2
+    }
+  },
+  "workflow": {
+    "scenarios": [
+      {
+        "query_timeout": "5s",
+        "duration": "0s",
+        "pacing": "0s",
+        "ramp_up": "0s",
+        "name": "ping",
+        "iterations": 5,
+        "threads": 2,
+        "statement": {
+          "name": "",
+          "path_to_query": "",
+          "args": ""
+        },
+        "report": {
+          "thresholds": {
+            "status": "passed",
+            "checks": [
+              {
+                "name": "max_failed_rate_pct",
+                "limit": 0,
+                "actual": 0,
+                "unit": "pct",
+                "passed": true
+              },
+              {
+                "name": "min_successful",
+                "limit": 10,
+                "actual": 10,
+                "unit": "count",
+                "passed": true
+              }
+            ]
+          },
+          "stop_reason": "iterations",
+          "metrics": {
+            "duration_ms": 3.3546,
+            "qps": 2980.9813390568174,
+            "success_rate_pct": 100,
+            "failed_rate_pct": 0,
+            "successful_total": 10,
+            "timeouts_total": 0,
+            "rows_read": 10,
+            "rows_affected": 0,
+            "latency_all_ms": {
+              "count": 10,
+              "min": 0,
+              "max": 2.6924,
+              "p50": 0,
+              "p90": 2.6924,
+              "p95": 2.6924,
+              "p99": 2.6924
+            },
+            "latency_success_ms": {
+              "count": 10,
+              "min": 0,
+              "max": 2.6924,
+              "p50": 0,
+              "p90": 2.6924,
+              "p95": 2.6924,
+              "p99": 2.6924
+            }
+          },
+          "status": "completed",
+          "scenario_duration": "3.3546ms",
+          "threads_total": 2,
+          "iterations_total": 10,
+          "queries_total": 10,
+          "qps": "2980.98",
+          "min_resp_time": "0s",
+          "max_resp_time": "2.6924ms",
+          "success_rate": "100.00%",
+          "failed_rate": "0.00%",
+          "p50_resp_time": "0s",
+          "p90_resp_time": "2.6924ms",
+          "p95_resp_time": "2.6924ms",
+          "p99_resp_time": "2.6924ms",
+          "affected_rows": 10,
+          "err_total": 0,
+          "top_errors": [],
+          "top_error_counts": {}
+        }
+      },
+      {
+        "query_timeout": "5s",
+        "duration": "0s",
+        "pacing": "10ms",
+        "ramp_up": "0s",
+        "name": "prepared",
+        "iterations": 50,
+        "threads": 2,
+        "statement": {
+          "name": "",
+          "path_to_query": "",
+          "args": "randIntRange 1 1000"
+        },
+        "report": {
+          "thresholds": {
+            "status": "passed",
+            "checks": [
+              {
+                "name": "max_failed_rate_pct",
+                "limit": 1,
+                "actual": 0,
+                "unit": "pct",
+                "passed": true
+              },
+              {
+                "name": "max_success_p95",
+                "limit": 250,
+                "actual": 0.314279,
+                "unit": "ms",
+                "passed": true
+              },
+              {
+                "name": "max_success_p99",
+                "limit": 750,
+                "actual": 0.423122,
+                "unit": "ms",
+                "passed": true
+              },
+              {
+                "name": "min_successful",
+                "limit": 99,
+                "actual": 100,
+                "unit": "count",
+                "passed": true
+              }
+            ]
+          },
+          "stop_reason": "iterations",
+          "metrics": {
+            "duration_ms": 520.1366,
+            "qps": 192.25718782335258,
+            "success_rate_pct": 100,
+            "failed_rate_pct": 0,
+            "successful_total": 100,
+            "timeouts_total": 0,
+            "rows_read": 100,
+            "rows_affected": 0,
+            "latency_all_ms": {
+              "count": 100,
+              "min": 0,
+              "max": 2.6924,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0.314279,
+              "p99": 0.423122
+            },
+            "latency_success_ms": {
+              "count": 100,
+              "min": 0,
+              "max": 2.6924,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0.314279,
+              "p99": 0.423122
+            }
+          },
+          "status": "completed",
+          "scenario_duration": "520.1366ms",
+          "threads_total": 2,
+          "iterations_total": 100,
+          "queries_total": 100,
+          "qps": "192.26",
+          "min_resp_time": "0s",
+          "max_resp_time": "2.6924ms",
+          "success_rate": "100.00%",
+          "failed_rate": "0.00%",
+          "p50_resp_time": "0s",
+          "p90_resp_time": "0s",
+          "p95_resp_time": "314.279µs",
+          "p99_resp_time": "423.122µs",
+          "affected_rows": 100,
+          "err_total": 0,
+          "top_errors": [],
+          "top_error_counts": {}
+        }
+      }
+    ]
+  },
+  "output": {
+    "report": {
+      "to_file": true,
+      "to_console": true
+    },
+    "log": null
+  }
+}

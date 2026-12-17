@@ -1,55 +1,93 @@
-# This workflow will build and test a Go project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-go
-
 name: loadhound
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.23.0'
+          go-version-file: go.mod
+      - run: go mod tidy -diff
+      - run: go vet -tags=release ./...
+      - run: go test -count=1 ./...
+      - run: go test -race -count=3 -shuffle=on -coverprofile=cover.out ./...
+      - name: Check coverage
+        uses: vladopajic/go-test-coverage@v2.23.1
+        with:
+          profile: cover.out
+      - name: Save the main coverage profile
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage
+          path: cover.out
+          if-no-files-found: error
 
-      - name: Run Gosec Security Scanner
-        uses: securego/gosec@master
+  badge:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: coverage
+      - uses: vladopajic/go-test-coverage@v2.23.1
+        with:
+          profile: cover.out
+          git-token: ${{ secrets.GITHUB_TOKEN }}
+          git-branch: badges
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.1.6
+          args: --build-tags=release
+      - uses: securego/gosec@v2.30.0
         with:
           args: ./...
 
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v8
-        with:
-          version: v2.1
-  
-      - name: Run tests and generate coverage profile
-        run: go test -race -coverprofile=cover.out ./...
-
-      - name: Update test coverage
-        uses: vladopajic/go-test-coverage@v2
-        with:
-          profile: cover.out
-          git-token: ${{ github.ref_name == 'main' && secrets.GITHUB_TOKEN || '' }}
-          git-branch: badges
-
-  windows:
-    runs-on: windows-latest
+  native:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows, macos]
+    runs-on: ${{ matrix.os }}-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test ./...
+      - run: go test -count=1 ./...
+      - name: Test 32-bit Windows
+        if: matrix.os == 'windows'
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: go test -count=1 ./...
 
   databases:
     runs-on: ubuntu-latest
@@ -77,13 +115,56 @@ jobs:
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uloadhound -pintegration"
           --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      LOADHOUND_TEST_POSTGRES_DSN: postgres://postgres:integration@127.0.0.1:5432/loadhound?sslmode=disable
+      LOADHOUND_TEST_MYSQL_DSN: loadhound:integration@tcp(127.0.0.1:3306)/loadhound
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
-      - name: Test the SQL drivers
-        env:
-          LOADHOUND_TEST_POSTGRES_DSN: postgres://postgres:integration@127.0.0.1:5432/loadhound?sslmode=disable
-          LOADHOUND_TEST_MYSQL_DSN: loadhound:integration@tcp(127.0.0.1:3306)/loadhound
-        run: go test -race -count=1 -v -run '^TestDatabaseIntegration$' ./internal
+      - name: Require both drivers and both compiled CLI runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/database-tests.log"
+          go test -race -count=1 -v -run '^Test(Database|CLI)Integration$' ./... | tee "$log"
+          for db in postgres mysql; do
+            for test in TestDatabaseIntegration TestCLIIntegration; do
+              grep -Fq -- "--- PASS: $test/$db (" "$log"
+            done
+          done
+          if grep -Fq -- '--- SKIP:' "$log"; then
+            echo 'Database integration tests must not skip any cases' >&2
+            exit 1
+          fi
+
+  snapshot:
+    name: Verify eight release archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v7.3.0
+        with:
+          version: v2.20.6
+          install-only: true
+      - name: Build a snapshot without publishing
+        run: |
+          goreleaser check
+          GORELEASER_CURRENT_TAG="$(go run . -version)" goreleaser release --snapshot
+      - name: Check checksums, files, binary targets and CLI
+        run: |
+          go test -count=1 -tags=release -run '^TestReleaseArchives$' -v .
+          expected=$(go run . -version)
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf dist/loadhound_Linux_x86_64.tar.gz -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP/unpacked"
+          test "$(./loadhound -version)" = "$expected"
+          for cfg in examples/postgres.toml examples/mysql.toml simple-test-example.toml; do
+            ./loadhound -validate "$cfg"
+          done

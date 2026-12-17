@@ -8,4 +8,4 @@ Licensed under the MIT License.
 package internal
 
 // Version identifies the same build in CLI output and JSON reports.
-const Version = "v0.2.1"
+const Version = "v0.3.0"

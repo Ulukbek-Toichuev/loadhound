@@ -37,9 +37,14 @@ func cliStreams(t *testing.T, dir string, wantCode int, env []string, args ...st
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "LOADHOUND_CLI_HELPER=1")
 	cmd.Env = append(cmd.Env, env...)
+	return checkProcess(t, ctx, cmd, wantCode)
+}
+
+func checkProcess(t *testing.T, ctx context.Context, cmd *exec.Cmd, wantCode int) (string, string) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err = cmd.Run()
+	err := cmd.Run()
 	output := stdout.String() + stderr.String()
 	require.NoError(t, ctx.Err())
 	if wantCode == 0 {
@@ -297,5 +302,26 @@ to_file=true
 			require.Equal(t, float64(tc.timeouts), sc.Report.Metrics["timeouts_total"])
 			require.Equal(t, float64(2-tc.timeouts), sc.Report.Metrics["successful_total"])
 		})
+	}
+}
+
+// Both processes write to the same directory, including on Windows.
+func TestConcurrentCLIReports(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := filepath.Abs(filepath.Join(fixtureDir, "report.toml"))
+	require.NoError(t, err)
+	t.Run("writers", func(t *testing.T) {
+		for i := range 2 {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				cliProcess(t, dir, 1, "-run", cfg)
+			})
+		}
+	})
+	files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	for _, path := range files {
+		checkLegacyReport(t, path)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,10 +71,13 @@ func run(args []string) error {
 
 func TestCLI(t *testing.T) {
 	registerCLI.Do(func() { sql.Register("cli-test", cliDriver{}) })
-	require.Equal(t, "v0.2.1", version)
+	require.Equal(t, "v0.3.0", version)
+	require.Equal(t, version, strings.TrimSpace(cliProcess(t, t.TempDir(), 0, "-version")))
 	require.NoError(t, run(nil))
 	require.NoError(t, run([]string{"-version"}))
-	require.NoError(t, run([]string{"-h"}))
+	help := cliProcess(t, t.TempDir(), 0, "-h")
+	require.Contains(t, help, "-validate")
+	require.Contains(t, help, "2  Performance threshold failed")
 	require.Error(t, run([]string{"unexpected"}))
 	require.Error(t, run([]string{"-run", filepath.Join(t.TempDir(), "missing.toml")}))
 	path := filepath.Join(t.TempDir(), "load.toml")
