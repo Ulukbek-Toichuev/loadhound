@@ -25,13 +25,27 @@ import (
 const version = internal.Version
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	os.Exit(cli(os.Args[1:], internal.GenerateReport))
 }
 
-func run(args []string) (runErr error) {
+type reportFunc func(*internal.RunResult, *internal.OutputConfig) error
+
+func cli(args []string, report reportFunc) int {
+	result, err := execute(args, report)
+	// Wait for all deferred cleanup before choosing the CI exit code.
+	violations := result.ThresholdError()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, errors.Join(err, violations))
+		return 1
+	}
+	if violations != nil {
+		fmt.Fprintln(os.Stderr, violations)
+		return 2
+	}
+	return 0
+}
+
+func execute(args []string, report reportFunc) (result *internal.RunResult, runErr error) {
 	flags := flag.NewFlagSet("loadhound", flag.ContinueOnError)
 	flags.Usage = usage
 	runFlag := flags.String("run", "", "Path to *.toml file with test configuration")
@@ -39,16 +53,16 @@ func run(args []string) (runErr error) {
 	versionFlag := flags.Bool("version", false, "Get LoadHound current version")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	if len(args) == 0 {
 		usage()
-		return nil
+		return nil, nil
 	}
 	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+		return nil, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 	// Check flag presence so an explicitly empty path cannot bypass a conflict.
 	var hasRun, hasValidate bool
@@ -61,14 +75,14 @@ func run(args []string) (runErr error) {
 		}
 	})
 	if hasRun && hasValidate {
-		return errors.New("-run and -validate are mutually exclusive")
+		return nil, errors.New("-run and -validate are mutually exclusive")
 	}
 	if *versionFlag {
 		if hasValidate {
-			return errors.New("-validate and -version are mutually exclusive")
+			return nil, errors.New("-validate and -version are mutually exclusive")
 		}
 		fmt.Println(version)
-		return nil
+		return nil, nil
 	}
 	path := *runFlag
 	if hasValidate {
@@ -76,31 +90,32 @@ func run(args []string) (runErr error) {
 	}
 	plan, err := internal.LoadExecutionPlan(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if hasValidate {
 		_, err := fmt.Print(plan.Summary())
-		return err
+		return nil, err
 	}
 
 	globalCtx, globalStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT)
 	defer globalStop()
 	logger, err := plan.NewLogger()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer func() { runErr = errors.Join(runErr, logger.Close()) }()
 	printWelcome(&logger.Logger, path, plan.ScenarioCount())
 	workflow := internal.NewWorkflow(plan, &logger.Logger)
-	result, err := workflow.Run(globalCtx)
+	result, err = workflow.Run(globalCtx)
 	// Failed and canceled scenarios still have useful partial results.
-	reportErr := internal.GenerateReport(result, plan.OutputConfig())
-	if err := errors.Join(err, reportErr); err != nil {
-		logger.Error().Err(err).Msg("Test ended with errors")
-		return err
+	if reportErr := report(result, plan.OutputConfig()); reportErr != nil {
+		err = errors.Join(err, fmt.Errorf("write report: %w", reportErr))
 	}
-	return nil
+	if err != nil {
+		logger.Error().Err(err).Msg("Test ended with errors")
+	}
+	return result, err
 }
 
 func usage() {

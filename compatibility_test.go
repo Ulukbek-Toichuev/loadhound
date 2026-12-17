@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ulukbek-Toichuev/loadhound/internal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +21,12 @@ const fixtureDir = "internal/testdata/v0.2.1"
 
 // Invoke the real main with its own working directory and driver registry.
 func cliProcess(t *testing.T, dir string, wantCode int, args ...string) string {
+	t.Helper()
+	stdout, stderr := cliStreams(t, dir, wantCode, nil, args...)
+	return stdout + stderr
+}
+
+func cliStreams(t *testing.T, dir string, wantCode int, env []string, args ...string) (string, string) {
 	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
@@ -28,7 +36,11 @@ func cliProcess(t *testing.T, dir string, wantCode int, args ...string) string {
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "LOADHOUND_CLI_HELPER=1")
-	output, err := cmd.CombinedOutput()
+	cmd.Env = append(cmd.Env, env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	output := stdout.String() + stderr.String()
 	require.NoError(t, ctx.Err())
 	if wantCode == 0 {
 		require.NoError(t, err, "%s", output)
@@ -37,13 +49,19 @@ func cliProcess(t *testing.T, dir string, wantCode int, args ...string) string {
 		require.ErrorAs(t, err, &exit, "%s", output)
 		require.Equal(t, wantCode, exit.ExitCode(), "%s", output)
 	}
-	return string(output)
+	return stdout.String(), stderr.String()
 }
 
 func TestCLIExitCodes(t *testing.T) {
 	if os.Getenv("LOADHOUND_CLI_HELPER") == "1" {
 		sql.Register("cli-test", cliDriver{})
 		os.Args = append([]string{"loadhound"}, os.Args[3:]...)
+		if os.Getenv("LOADHOUND_TEST_REPORT_ERROR") == "1" {
+			// The config is a regular file, so creating a file below it fails on every OS.
+			os.Exit(cli(os.Args[1:], func(*internal.RunResult, *internal.OutputConfig) error {
+				return os.WriteFile(filepath.Join("test.toml", "report.json"), nil, 0600)
+			}))
+		}
 		main()
 		return
 	}
@@ -133,6 +151,8 @@ func checkLegacyReport(t *testing.T, path string) {
 		report, ok := scenario["report"].(map[string]any)
 		require.True(t, ok)
 		checkNumericReport(t, report)
+		require.Equal(t, map[string]any{"status": "not_configured", "checks": []any{}}, report["thresholds"])
+		delete(report, "thresholds")
 		delete(report, "metrics")
 		delete(report, "stop_reason")
 		delete(report, "p99_resp_time")

@@ -166,3 +166,46 @@ func TestDriverEchoDoesNotExposeInputsInReportOrLogs(t *testing.T) {
 	require.Equal(t, map[string]int64{"driver echoed [redacted] SQL [redacted] value '[redacted]'": 2},
 		result.Scenarios[0].TopErrorCounts)
 }
+
+func TestReportWritesThresholdsWhenConsoleFails(t *testing.T) {
+	dir := useTempWorkingDir(t)
+	limits := limitsForTest(1, time.Second, time.Second, 1)
+	scenarios := []ScenarioResult{
+		{Status: statusCompletedWithErrors, QueriesTotal: 1000, ErrCount: 11, FailedRate: 1.1, SuccessfulTotal: 989,
+			SuccessLatency: &LatencyStats{Count: 989, P95: time.Millisecond, P99: time.Millisecond}},
+		{Status: statusEmpty},
+	}
+	for i, sc := range scenarios {
+		scenarios[i].Thresholds = evaluateThresholds(limits, sc)
+	}
+	run := &RunResult{Scenarios: scenarios}
+	output := &OutputConfig{ReportConfig: &ReportConfig{ToConsole: true, ToFile: true}}
+
+	// Simulate a closed console without closing the test runner's stdout.
+	closed, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	prev := os.Stdout
+	t.Cleanup(func() { os.Stdout = prev })
+	os.Stdout = closed
+	require.ErrorIs(t, GenerateReport(run, output), os.ErrClosed)
+	require.ErrorContains(t, run.ThresholdError(), "max_failed_rate_pct actual=1.1% limit=1%")
+
+	files, err := filepath.Glob(filepath.Join(dir, "loadhound_report_*.json"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(filepath.Clean(files[0]))
+	require.NoError(t, err)
+	var doc reportDocument
+	require.NoError(t, json.Unmarshal(data, &doc))
+	require.Len(t, doc.Workflow.Scenarios, 2)
+	first, second := doc.Workflow.Scenarios[0].Report.Thresholds, doc.Workflow.Scenarios[1].Report.Thresholds
+	require.Len(t, first.Checks, 4)
+	require.Len(t, second.Checks, 4)
+	require.Equal(t, "failed", first.Status)
+	require.False(t, *first.Checks[0].Passed)
+	require.True(t, *first.Checks[1].Passed)
+	require.Equal(t, "not_evaluated", second.Status)
+	require.Nil(t, second.Checks[1].Passed)
+	require.Nil(t, second.Checks[1].Actual)
+}

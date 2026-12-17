@@ -79,6 +79,8 @@ func TestDatabaseIntegration(t *testing.T) {
 
 			a := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
 			b := &ScenarioConfig{Threads: 2, Iterations: 3, StatementConfig: &StatementConfig{Query: "SELECT 1 WHERE 1=" + tc.param, Args: "randIntRange 1 2"}}
+			a.Thresholds = limitsForTest(0, time.Minute, time.Minute, 6)
+			b.Thresholds = limitsForTest(0, time.Minute, time.Minute, 6)
 			run := &RunConfig{DbConfig: cfg, WorkflowConfig: &WorkflowConfig{Scenarios: []*ScenarioConfig{a, b}}, OutputConfig: &OutputConfig{ReportConfig: &ReportConfig{}}}
 			logger := zerolog.Nop()
 			result, err := NewWorkflow(mustPlan(t, run), &logger).Run(ctx)
@@ -86,6 +88,7 @@ func TestDatabaseIntegration(t *testing.T) {
 			require.Len(t, result.Scenarios, 2)
 			for _, sc := range result.Scenarios {
 				require.Equal(t, "completed", sc.Status)
+				require.Equal(t, "passed", sc.Thresholds.Status)
 				require.EqualValues(t, 6, sc.QueriesTotal)
 				require.EqualValues(t, 6, sc.RowsAffectedTotal)
 				require.EqualValues(t, 6, sc.RowsRead)
@@ -111,6 +114,9 @@ query_timeout = "200ms"
 [workflow.scenarios.statement]
 query = %q
 args = %q
+[workflow.scenarios.thresholds]
+max_failed_rate_pct = 0
+max_success_p99 = "1s"
 `, driver, query, args))
 	require.NoError(t, err)
 	logger := zerolog.Nop()
@@ -126,6 +132,9 @@ args = %q
 	require.EqualValues(t, 1, r.TimeoutsTotal)
 	require.Equal(t, "iterations", r.StopReason)
 	require.Nil(t, r.SuccessLatency)
+	require.Equal(t, "not_evaluated", r.Thresholds.Status)
+	require.Nil(t, r.Thresholds.Checks[1].Actual)
+	require.NoError(t, result.ThresholdError())
 
 	next := client.QueryContext(ctx, "SELECT 1")
 	require.NoError(t, next.Err)

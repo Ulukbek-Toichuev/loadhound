@@ -19,19 +19,32 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Ulukbek-Toichuev/loadhound/internal"
 	"github.com/stretchr/testify/require"
 )
 
 type cliDriver struct{}
-type cliConn struct{ failedOnce bool }
+type cliConn struct{ failedOnce, failClose bool }
 
-var cliOpens atomic.Int64
+var cliOpens, countedAttempts atomic.Int64
 
-func (cliDriver) Open(string) (driver.Conn, error)  { cliOpens.Add(1); return &cliConn{}, nil }
-func (cliConn) Close() error                        { return nil }
+func (cliDriver) Open(dsn string) (driver.Conn, error) {
+	cliOpens.Add(1)
+	return &cliConn{failClose: dsn == "close-error"}, nil
+}
+func (c cliConn) Close() error {
+	if c.failClose {
+		return errors.New("synthetic close error")
+	}
+	return nil
+}
 func (cliConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected transaction") }
 func (cliConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected prepare") }
 func (c *cliConn) ExecContext(ctx context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if (query == "DELETE FROM ten_errors" && countedAttempts.Add(1) <= 10) ||
+		(query == "DELETE FROM eleven_errors" && countedAttempts.Add(1) <= 11) {
+		return nil, errors.New("synthetic failure")
+	}
 	if query == "DELETE FROM timeout_all" || (query == "DELETE FROM timeout_once" && !c.failedOnce) {
 		c.failedOnce = true
 		if _, ok := ctx.Deadline(); !ok {
@@ -48,6 +61,12 @@ func (c *cliConn) ExecContext(ctx context.Context, query string, _ []driver.Name
 }
 
 var registerCLI sync.Once
+
+// Tests of command parsing inspect errors directly. Process tests exercise cli.
+func run(args []string) error {
+	result, err := execute(args, internal.GenerateReport)
+	return errors.Join(err, result.ThresholdError())
+}
 
 func TestCLI(t *testing.T) {
 	registerCLI.Do(func() { sql.Register("cli-test", cliDriver{}) })

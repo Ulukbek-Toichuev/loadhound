@@ -246,5 +246,6 @@ func (m *Metric) GetFailedRate() float64 {
 	if m.QueriesTotal == 0 {
 		return 0
 	}
-	return (float64(m.ErrorsTotal) / float64(m.QueriesTotal)) * 100
+	// Multiplying first avoids turning an exact 7/100 into 7.000000000000001%.
+	return 100 * float64(m.ErrorsTotal) / float64(m.QueriesTotal)
 }

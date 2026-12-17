@@ -254,7 +254,7 @@ func TestSQLCleanup(t *testing.T) {
 
 func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	dir := useTempWorkingDir(t)
-	sc := &ScenarioConfig{Threads: 1, Iterations: 10, QueryTimeout: time.Hour, StatementConfig: &StatementConfig{Query: "SELECT 1"}}
+	sc := &ScenarioConfig{Threads: 1, Iterations: 10, QueryTimeout: time.Hour, Thresholds: limitsForTest(0, time.Second, time.Second, 1), StatementConfig: &StatementConfig{Query: "SELECT 1"}}
 	cfg, d := testWorkflow(sc)
 	cfg.OutputConfig.ReportConfig.ToFile = true
 	d.queryStarted = make(chan struct{})
@@ -280,6 +280,8 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.Len(t, result.Scenarios, 1)
 	canceled := result.Scenarios[0]
 	require.Equal(t, "canceled", canceled.Status)
+	require.Equal(t, "not_evaluated", canceled.Thresholds.Status)
+	require.NoError(t, result.ThresholdError())
 	require.Zero(t, canceled.TimeoutsTotal)
 	require.EqualValues(t, 1, canceled.QueriesTotal)
 	require.EqualValues(t, 1, canceled.ThreadsTotal)
@@ -294,6 +296,8 @@ func TestWorkflowCancellationPreservesReport(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &doc))
 	require.Len(t, doc.Workflow.Scenarios, 1)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.Status)
+	require.Equal(t, "not_evaluated", doc.Workflow.Scenarios[0].Report.Thresholds.Status)
+	require.Nil(t, doc.Workflow.Scenarios[0].Report.Thresholds.Checks[2].Passed)
 	require.Zero(t, doc.Workflow.Scenarios[0].Report.Metrics.TimeoutsTotal)
 	require.Equal(t, "canceled", doc.Workflow.Scenarios[0].Report.StopReason)
 	require.EqualValues(t, 1, doc.Workflow.Scenarios[0].Report.Metrics.LatencyAllMS.Count)

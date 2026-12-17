@@ -29,6 +29,11 @@ query_timeout = "1.5s"
 [workflow.scenarios.statement]
 query = "SELECT private_sql_marker"
 args = "randIntRange 12 34"
+[workflow.scenarios.thresholds]
+max_failed_rate_pct = 0
+max_success_p95 = "250ms"
+max_success_p99 = "750ms"
+min_successful = 1000
 
 [[workflow.scenarios]]
 name = "write"
@@ -55,6 +60,7 @@ func TestValidateOfflineCLI(t *testing.T) {
 	out := cliProcess(t, dir, 0, "-validate", "test.toml")
 	for _, text := range []string{
 		"Configuration valid (offline)", "Driver: cli-test", "Scenarios: 2",
+		"thresholds: max_failed_rate_pct=0  max_success_p95=250ms  max_success_p99=750ms  min_successful=1000",
 		`1. "read"  threads=4  iterations=250 per thread  planned_attempts=1000`,
 		`2. "write"  threads=2  duration=20s  pacing=500ms  ramp_up=2s`,
 		"query_timeout=1.5s  operation=query  prepared=true", "query_timeout=0s  operation=exec  prepared=false",
@@ -99,6 +105,9 @@ func TestValidateAndRunShareLocalErrors(t *testing.T) {
 		{`query_timeout = "1.5s"`, `query_timeout = "soon"`, "query_timeout"},
 		{"query_timeout", "query_timout", "query_timout"},
 		{"debug", "bogus", "output.log.level"},
+		{"max_failed_rate_pct = 0", "max_failed_rate_pct = nan", "scenario 1 (read): thresholds.max_failed_rate_pct"},
+		{"min_successful = 1000", "min_successful = 1001", "scenario 1 (read): thresholds.min_successful"},
+		{"max_success_p95", "max_sucess_p95", "max_sucess_p95"},
 		{"randIntRange 12 34", "randIntRange 12 12", "scenario 1 (read): statement.args"},
 		{"SELECT private_sql_marker", "-- unknown", "scenario 1 (read): statement.query"},
 		{`query = "UPDATE widgets SET size=1"`, `path_to_query = "empty.sql"`, "query is empty"},

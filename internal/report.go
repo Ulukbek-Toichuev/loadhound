@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -19,6 +20,7 @@ import (
 const reportSchemaVersion = 1
 
 type Report struct {
+	Thresholds        ThresholdResult  `json:"thresholds"`
 	StopReason        string           `json:"stop_reason"`
 	Metrics           reportMetrics    `json:"metrics"`
 	Status            string           `json:"status"`
@@ -143,15 +145,17 @@ func GenerateReport(result *RunResult, output *OutputConfig) error {
 		return nil
 	}
 	reportCfg := output.ReportConfig
-	if !reportCfg.ToConsole && !reportCfg.ToFile {
-		return nil
-	}
+	var err error
 	if reportCfg.ToConsole {
-		printColorReport(result)
+		err = printColorReport(result)
 	}
-	if !reportCfg.ToFile {
-		return nil
+	if reportCfg.ToFile {
+		err = errors.Join(err, writeReportFile(result, output))
 	}
+	return err
+}
+
+func writeReportFile(result *RunResult, output *OutputConfig) error {
 	data, err := json.MarshalIndent(newReportDocument(result, output), "", "  ")
 	if err != nil {
 		return err
@@ -192,6 +196,7 @@ func newReportDocument(result *RunResult, output *OutputConfig) reportDocument {
 
 func formatReport(sc ScenarioResult) Report {
 	report := Report{
+		Thresholds:        sc.Thresholds,
 		StopReason:        sc.StopReason,
 		Status:            sc.Status,
 		Duration:          sc.Elapsed.String(),
@@ -231,53 +236,68 @@ func formatReport(sc ScenarioResult) Report {
 	return report
 }
 
-func printColorReport(result *RunResult) {
+func printColorReport(result *RunResult) error {
+	out := new(strings.Builder)
 	bold := color.New(color.Bold).SprintFunc()
 	green := color.New(color.FgGreen).SprintFunc()
 	cyan := color.New(color.FgCyan).SprintFunc()
 
 	printLatency := func(label string, s *LatencyStats) {
 		if s == nil {
-			fmt.Printf("%s (n=0): N/A\n", label)
+			fmt.Fprintf(out, "%s (n=0): N/A\n", label)
 			return
 		}
-		fmt.Printf("%s (n=%d) - min: %s  max: %s\n", label, s.Count, cyan(s.Min), cyan(s.Max))
-		fmt.Printf("  p50: %s  p90: %s  p95: %s  p99: %s\n",
+		fmt.Fprintf(out, "%s (n=%d) - min: %s  max: %s\n", label, s.Count, cyan(s.Min), cyan(s.Max))
+		fmt.Fprintf(out, "  p50: %s  p90: %s  p95: %s  p99: %s\n",
 			cyan(s.P50), cyan(s.P90), cyan(s.P95), cyan(s.P99))
 	}
 
-	fmt.Print(bold("\n========== LoadHound Report ==========\n"))
-	fmt.Printf("pool waits: %s  total wait time: %s\n", cyan(result.Pool.WaitCount), cyan(result.Pool.WaitDuration))
-	for _, report := range result.Scenarios {
-		fmt.Println()
-		fmt.Println(bold(fmt.Sprintf("Name: %s", report.Name)))
-		fmt.Printf("status: %s  stop reason: %s\n", report.Status, report.StopReason)
-		fmt.Printf("duration: %s\n", cyan(report.Elapsed))
-		fmt.Printf("queries total: %s  successful: %s  qps: %s\n",
+	fmt.Fprint(out, bold("\n========== LoadHound Report ==========\n"))
+	fmt.Fprintf(out, "pool waits: %s  total wait time: %s\n", cyan(result.Pool.WaitCount), cyan(result.Pool.WaitDuration))
+	for i, report := range result.Scenarios {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, bold(fmt.Sprintf("Scenario %d. Name: %s", i+1, report.Name)))
+		fmt.Fprintf(out, "status: %s  stop reason: %s\n", report.Status, report.StopReason)
+		fmt.Fprintf(out, "duration: %s\n", cyan(report.Elapsed))
+		fmt.Fprintf(out, "queries total: %s  successful: %s  qps: %s\n",
 			cyan(report.QueriesTotal), cyan(report.SuccessfulTotal), cyan(fmt.Sprintf("%.2f", report.QPS)))
 		if report.QueriesTotal > 0 {
-			fmt.Printf("success_rate: %.2f%%  failed_rate: %.2f%%\n", report.SuccessRate, report.FailedRate)
+			fmt.Fprintf(out, "success_rate: %.2f%%  failed_rate: %.2f%%\n", report.SuccessRate, report.FailedRate)
 		} else {
-			fmt.Println("success_rate: N/A  failed_rate: N/A")
+			fmt.Fprintln(out, "success_rate: N/A  failed_rate: N/A")
 		}
-		fmt.Printf("rows read: %s  rows affected: %s\n", cyan(report.RowsRead), cyan(report.RowsAffected))
+		fmt.Fprintf(out, "rows read: %s  rows affected: %s\n", cyan(report.RowsRead), cyan(report.RowsAffected))
 		printLatency("all attempts", report.Latency)
 		printLatency("successful attempts", report.SuccessLatency)
-		fmt.Println()
+		fmt.Fprintln(out)
 
-		fmt.Println(bold("Thread"))
-		fmt.Printf("thread count: %s\n", cyan(report.ThreadsTotal))
-		fmt.Printf("iteration count: %s\n", cyan(report.IterationsTotal))
-		fmt.Println()
+		fmt.Fprintf(out, "thresholds: %s\n", report.Thresholds.Status)
+		for _, check := range report.Thresholds.Checks {
+			status := thresholdNotEvaluated
+			if check.Passed != nil {
+				status = thresholdFailed
+				if *check.Passed {
+					status = thresholdPassed
+				}
+			}
+			fmt.Fprintf(out, "  %s  %s\n", status, check)
+		}
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, bold("Thread"))
+		fmt.Fprintf(out, "thread count: %s\n", cyan(report.ThreadsTotal))
+		fmt.Fprintf(out, "iteration count: %s\n", cyan(report.IterationsTotal))
+		fmt.Fprintln(out)
 
-		fmt.Println(bold("Errors"))
-		fmt.Printf("errors count: %s  query timeouts: %s\n", cyan(report.ErrCount), cyan(report.TimeoutsTotal))
+		fmt.Fprintln(out, bold("Errors"))
+		fmt.Fprintf(out, "errors count: %s  query timeouts: %s\n", cyan(report.ErrCount), cyan(report.TimeoutsTotal))
 		if len(report.TopErrors) == 0 {
-			fmt.Println(green("No errors recorded."))
+			fmt.Fprintln(out, green("No errors recorded."))
 		} else {
 			for idx, err := range report.TopErrors {
-				fmt.Printf("%d. %s (%d)\n", idx+1, err, report.TopErrorCounts[err])
+				fmt.Fprintf(out, "%d. %s (%d)\n", idx+1, err, report.TopErrorCounts[err])
 			}
 		}
 	}
+	_, err := fmt.Print(out.String())
+	return err
 }

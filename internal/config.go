@@ -73,7 +73,8 @@ type ScenarioConfig struct {
 	Threads         int              `toml:"threads" json:"threads"`             // Number of concurrent threads
 	Pacing          time.Duration    `toml:"pacing" json:"pacing"`               // Minimum interval between iteration starts
 	RampUp          time.Duration    `toml:"ramp_up" json:"ramp_up"`             // Time to ramp from 0 to N threads
-	StatementConfig *StatementConfig `toml:"statement" json:"statement"`         // SQL statement to execute
+	Thresholds      ThresholdConfig  `toml:"thresholds" json:"thresholds"`
+	StatementConfig *StatementConfig `toml:"statement" json:"statement"` // SQL statement to execute
 }
 
 // StatementConfig holds the SQL query definition used by each scenario.

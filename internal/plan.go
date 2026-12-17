@@ -74,6 +74,10 @@ func buildExecutionPlan(cfg *RunConfig, baseDir string) (*ExecutionPlan, error) 
 		if sc.Iterations > 0 && int64(sc.Threads) > math.MaxInt64/int64(sc.Iterations) {
 			return nil, fmt.Errorf("scenario %d (%s): threads * iterations exceeds the maximum attempt count (%d)", i+1, sc.Name, int64(math.MaxInt64))
 		}
+		attempts := int64(sc.Threads) * int64(sc.Iterations)
+		if err := sc.Thresholds.validate(attempts); err != nil {
+			return nil, fmt.Errorf("scenario %d (%s): thresholds.%w", i+1, sc.Name, err)
+		}
 		stmt := *sc.StatementConfig
 		statement, err := compileStatement(&stmt, baseDir)
 		if err != nil {
@@ -81,9 +85,10 @@ func buildExecutionPlan(cfg *RunConfig, baseDir string) (*ExecutionPlan, error) 
 		}
 		sp := &plan.scenarios[i]
 		sp.cfg = *sc
+		sp.cfg.Thresholds = sc.Thresholds.clone()
 		sp.cfg.StatementConfig = &stmt
 		sp.statement = statement
-		sp.attempts = int64(sc.Threads) * int64(sc.Iterations)
+		sp.attempts = attempts
 	}
 	return plan, nil
 }
@@ -139,6 +144,9 @@ func (p *ExecutionPlan) Summary() string {
 			fmt.Fprintf(&b, "  iterations=%d per thread  planned_attempts=%d", sc.Iterations, sp.attempts)
 		}
 		fmt.Fprintf(&b, "  pacing=%s  ramp_up=%s  query_timeout=%s  operation=%s  prepared=%t\n", sc.Pacing, sc.RampUp, sc.QueryTimeout, sp.statement.kind, len(sp.statement.generators) > 0)
+		if limits := sc.Thresholds.summary(); limits != "" {
+			fmt.Fprintf(&b, "     thresholds: %s\n", limits)
+		}
 	}
 	return b.String()
 }

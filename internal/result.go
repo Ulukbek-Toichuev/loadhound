@@ -44,6 +44,7 @@ type ScenarioResult struct {
 	Name              string
 	Status            string
 	StopReason        string
+	Thresholds        ThresholdResult
 	Elapsed           time.Duration
 	ThreadsTotal      int64
 	IterationsTotal   int64
@@ -173,6 +174,7 @@ func newScenarioResult(cfg *ScenarioConfig, m *Metric) ScenarioResult {
 	default:
 		r.Status = statusCompleted
 	}
+	r.Thresholds = evaluateThresholds(cfg.Thresholds, r)
 	for _, msg := range r.TopErrors {
 		r.TopErrorCounts[msg] = m.ErrMap[msg]
 	}

@@ -156,6 +156,48 @@ Cancellation depends on driver support. A call can take longer than its limit
 to return, and a timeout does not guarantee that a write was rolled back.
 Check the database state before repeating a write.
 
+#### Performance thresholds for CI
+
+Add `[workflow.scenarios.thresholds]` to each scenario that needs performance
+checks. All four limits are optional. This example expects 1,000 attempts,
+allows up to 10 failures and checks latency on the successful attempts.
+
+```toml
+[[workflow.scenarios]]
+name = "read"
+threads = 4
+iterations = 250
+query_timeout = "2s"
+
+[workflow.scenarios.statement]
+query = "SELECT 1"
+
+[workflow.scenarios.thresholds]
+max_failed_rate_pct = 1.0
+max_success_p95 = "250ms"
+max_success_p99 = "750ms"
+min_successful = 950
+```
+
+| Field | Pass condition | Allowed value |
+|---|---|---|
+| `max_failed_rate_pct` | Failed attempts divided by all attempts, in percent, stays at or below the limit | Finite number from 0 to 100 inclusive. Zero rejects any failure |
+| `max_success_p95` | p95 of successful attempts stays at or below the limit | Positive duration |
+| `max_success_p99` | p99 of successful attempts stays at or below the limit | Positive duration |
+| `min_successful` | Successful attempts reach or exceed the minimum | Positive integer, at most `threads × iterations` in iteration mode |
+
+Use quoted durations with explicit units, such as `"250ms"`. LoadHound
+interprets a bare integer as nanoseconds.
+
+LoadHound evaluates every configured limit after all workers finish. It compares
+the original measurements before display rounding. A single failure among
+30,000 attempts fails a zero-percent limit even when the report displays
+`0.00%`. Timeouts count as failures. For small samples, combine a percentile
+limit with `min_successful` to require enough successful responses.
+
+Omitting a field disables that check. An empty table is equivalent to omitting
+the section. Remove the section before using a configuration with v0.2.1.
+
 #### Statement Configuration (`[workflow.scenarios.statement]`)
 
 | Field | Type | Required | Description | Constraints | Example |
@@ -258,8 +300,9 @@ thread. A duration-based scenario shows its time limit instead. The plan lists
 each scenario in file order and omits the DSN, SQL and generator arguments.
 
 Both commands use the same local checks for TOML keys, required fields, driver
-name, pool settings, scheduling, query timeout, log level, SQL source, statement type and
-generator arguments. Relative SQL paths resolve from the TOML directory.
+name, pool settings, scheduling, query timeout, performance thresholds, log
+level, SQL source, statement type and generator arguments. Relative SQL paths
+resolve from the TOML directory.
 `-validate` returns 0 on success and 1 on error. It never connects to the
 database or creates report or log files, even when file output is enabled.
 
@@ -321,6 +364,14 @@ report and log fields. It masks verbatim echoes of these inputs in query errors.
 Drivers can still return fragments or reformatted values. Review messages before
 sharing results.
 
+Each scenario's `report.thresholds` records a status independent of the SQL
+outcome. The `checks` array follows the order in the threshold table. Each
+entry includes `name`, `limit`, `actual`, `unit` (`pct`, `ms` or `count`) and
+`passed`. With no limits the status is `not_configured` and the array is empty.
+Otherwise completed scenarios receive `passed` or `failed`. For a failed,
+empty or canceled scenario, the status is `not_evaluated`, each `passed` is
+`null` and the report retains any available measurements.
+
 The following example shows the `report` object for a completed scenario.
 
 ```json
@@ -344,6 +395,15 @@ The following example shows the `report` object for a completed scenario.
   "err_total": 0,
   "top_errors": [],
   "top_error_counts": {},
+  "thresholds": {
+    "status": "passed",
+    "checks": [
+      { "name": "max_failed_rate_pct", "limit": 0, "actual": 0, "unit": "pct", "passed": true },
+      { "name": "max_success_p95", "limit": 10, "actual": 8, "unit": "ms", "passed": true },
+      { "name": "max_success_p99", "limit": 12, "actual": 8.71, "unit": "ms", "passed": true },
+      { "name": "min_successful", "limit": 30, "actual": 30, "unit": "count", "passed": true }
+    ]
+  },
   "metrics": {
     "duration_ms": 15000,
     "qps": 2,
@@ -365,19 +425,25 @@ The following example shows the `report` object for a completed scenario.
 
 ### Exit status
 
-| Scenario status | Meaning | CLI outcome |
-|---|---|---|
-| `completed` | All queries succeeded | Success |
-| `completed_with_errors` | Some queries succeeded and some failed | Success with errors in the report |
-| `failed` | Every query failed | Nonzero |
-| `empty` | No queries ran | Nonzero |
-| `canceled` | The run was interrupted | Nonzero |
+| Code | Meaning |
+|---|---|
+| `0` | Validation succeeded, or all scenarios completed and all configured checks passed |
+| `1` | Configuration, connection, preparation, output or cleanup failed, or a scenario was `failed`, `empty` or `canceled` |
+| `2` | At least one performance threshold failed and no condition for code `1` occurred |
 
-Query errors do not stop other scenarios. A single failed, empty or canceled
-scenario makes the whole command exit with code 1 after reporting. Cancellation
-stops new starts, interrupts pacing, waits for running workers and produces a
-partial report if enabled. Configuration, connection and output failures also
-return a nonzero exit code.
+A scenario is `completed` when every attempt succeeds and `completed_with_errors`
+when only some succeed. Both can pass CI. A scenario is `failed` if every
+attempt fails, `empty` if no queries ran, and `canceled` if interrupted.
+
+The CLI reports each violation to stderr with the scenario index and name,
+actual value, limit and sample counts, even when reports and logs are disabled.
+For example, with the 1% limit above, 11 failures in 1,000 attempts yield
+code `2`. Removing the thresholds restores code `0` for the same partial failure.
+
+Query errors do not stop other scenarios. Cancellation stops new starts,
+interrupts pacing and waits for running workers. LoadHound writes available
+results when reporting is enabled. If reporting or cleanup fails alongside
+a threshold violation, the CLI reports both and returns `1`.
 
 ## Tests
 
